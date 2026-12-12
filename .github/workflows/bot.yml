@@ -24,5 +24,5 @@ jobs:
       - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: "${{ 9025176236:AAH4VqX0IDIZPVxcLg4wupWSWPhZIAj5_Vg }}"
-          TELEGRAM_CHAT_ID: "${{ 9100677851 }}"
+          TELEGRAM_CHAT_ID: "${{ 9025176236 }}"
         run: python main.py
