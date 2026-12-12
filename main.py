@@ -455,35 +455,29 @@ def news_report():
 
 def main():
 
-    print("Starting Crypto Monitor...")
+    print("Starting Crypto Monitor...", flush=True)
 
     if not TOKEN or not CHAT_ID:
+        raise RuntimeError("Telegram secrets are missing.")
 
-        raise RuntimeError(
-            "Telegram secrets are missing."
-        )
+    print("Telegram settings OK", flush=True)
 
+    print("Fetching market data...", flush=True)
     market = market_report()
+    print("Market report completed.", flush=True)
 
-    print("Market report completed.")
-
+    print("Fetching news...", flush=True)
     news = news_report()
+    print("News report completed.", flush=True)
 
-    print("News report completed.")
+    message = market + "\n\n" + news
 
-    message = (
-        market
-        + "\n\n"
-        + news
-    )
-
+    print("Sending Telegram message...", flush=True)
     send_telegram(message)
 
-    print("Telegram message sent successfully.")
-
-    print("Bot finished successfully.")
+    print("Telegram message sent successfully.", flush=True)
+    print("Bot finished successfully.", flush=True)
 
 
 if __name__ == "__main__":
-
     main()
