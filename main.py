@@ -1,33 +1,47 @@
 # -*- coding: utf-8 -*-
+"""
+TAKY CRYPTO SMART BOT
+Price data: CoinGecko API
+News: CoinDesk, Cointelegraph, Decrypt
+Indicators: hourly EMA 9/21, RSI 14, support/resistance
+Monitoring only: no trading orders are placed.
+"""
 
 import os
-import re
+import json
 import html
+import re
+import time
 import requests
 import feedparser
 
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 
-
-# =========================
+# -------------------------
 # SETTINGS
-# =========================
+# -------------------------
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-BASE = "https://data-api.binance.vision"
-TELEGRAM_URL = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+# Optional CoinGecko Demo API key.
+COINGECKO_API_KEY = os.getenv("COINGECKO_API_KEY", "").strip()
+COINGECKO_BASE = "https://api.coingecko.com/api/v3"
 
 COINS = {
-    "BTC": "BTCUSDT",
-    "XRP": "XRPUSDT",
-    "PROM": "PROMUSDT",
-    "BNB": "BNBUSDT",
-    "ETH": "ETHUSDT",
-    "EVAA": "EVAAUSDT",
+    "BTC": {"id": "bitcoin", "name": "Bitcoin"},
+    "XRP": {"id": "ripple", "name": "XRP"},
+    "PROM": {"id": "prometeus", "name": "Prom"},
+    "BNB": {"id": "binancecoin", "name": "BNB"},
+    "ETH": {"id": "ethereum", "name": "Ethereum"},
+    "EVAA": {"id": "evaa-protocol", "name": "EVAA Protocol"},
 }
+
+PRICE_ALERT_LIMIT = 5.0
+STATE_FILE = "seen.json"
+NEWS_MAX_AGE_MINUTES = 30
+REQUEST_TIMEOUT = 25
 
 RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -37,29 +51,43 @@ RSS_FEEDS = [
 
 KEYWORDS = [
     "bitcoin", "btc", "ethereum", "eth", "xrp", "ripple",
-    "bnb", "binance", "prom", "evaa",
-    "sec", "etf", "fed", "federal reserve",
-    "interest rate", "inflation",
-    "hack", "exploit", "security", "breach",
-    "listing", "delisting", "partnership",
-    "lawsuit", "regulation", "approval",
-    "liquidation", "bankruptcy", "upgrade",
-    "mainnet", "launch", "acquisition",
+    "bnb", "binance", "prom", "prometeus", "evaa",
+    "sec", "etf", "fed", "federal reserve", "interest rate",
+    "inflation", "hack", "exploit", "security", "breach",
+    "listing", "delisting", "partnership", "lawsuit",
+    "regulation", "approval", "liquidation", "bankruptcy",
+    "upgrade", "mainnet", "launch", "acquisition",
 ]
 
-SESSION = requests.Session()
-
-SESSION.headers.update({
-    "User-Agent": "Mozilla/5.0 CryptoMonitor/2.0"
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "TAKY-CRYPTO-SMART-BOT/1.0",
+    "accept": "application/json",
 })
 
+if COINGECKO_API_KEY:
+    session.headers["x-cg-demo-api-key"] = COINGECKO_API_KEY
 
-# =========================
-# TELEGRAM
-# =========================
+
+# -------------------------
+# GENERAL HELPERS
+# -------------------------
+
+def log(message):
+    print(message, flush=True)
+
+
+def get_json(url, params=None):
+    response = session.get(
+        url,
+        params=params,
+        timeout=REQUEST_TIMEOUT
+    )
+    response.raise_for_status()
+    return response.json()
+
 
 def send_telegram(message):
-
     if not TOKEN or not CHAT_ID:
         raise RuntimeError(
             "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID"
@@ -67,229 +95,448 @@ def send_telegram(message):
 
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
-    response = SESSION.post(
-        url,
-        data={
-            "chat_id": CHAT_ID,
-            "text": message,
-            "disable_web_page_preview": True,
-        },
-        timeout=25,
-    )
+    chunks = []
 
-    response.raise_for_status()
+    while message:
+        if len(message) <= 4000:
+            chunks.append(message)
+            break
 
-    result = response.json()
+        split_at = message.rfind("\n", 0, 4000)
 
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram error: {result}")
+        if split_at < 1000:
+            split_at = 4000
 
-    return True
+        chunks.append(message[:split_at])
+        message = message[split_at:].lstrip()
 
+    for chunk in chunks:
+        response = session.post(
+            url,
+            data={
+                "chat_id": CHAT_ID,
+                "text": chunk,
+                "disable_web_page_preview": True,
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
 
-# =========================
-# BINANCE PUBLIC DATA
-# =========================
+        response.raise_for_status()
+        result = response.json()
 
-def binance_request(endpoint, params):
-
-    url = BASE + endpoint
-
-    response = SESSION.get(
-        url,
-        params=params,
-        timeout=20,
-    )
-
-    response.raise_for_status()
-
-    return response.json()
+        if not result.get("ok"):
+            raise RuntimeError(
+                f"Telegram API error: {result}"
+            )
 
 
-# =========================
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as file:
+            state = json.load(file)
+
+    except (OSError, ValueError):
+        state = {}
+
+    state.setdefault("news", [])
+    state.setdefault("price_alerts", {})
+
+    return state
+
+
+def save_state(state):
+    state["news"] = state.get("news", [])[-500:]
+
+    with open(STATE_FILE, "w", encoding="utf-8") as file:
+        json.dump(state, file, ensure_ascii=False)
+
+
+# -------------------------
 # TECHNICAL INDICATORS
-# =========================
+# -------------------------
 
 def calculate_ema(values, period):
-
     if len(values) < period:
         return None
 
     alpha = 2 / (period + 1)
-
     result = sum(values[:period]) / period
 
     for value in values[period:]:
-        result = (
-            value * alpha
-            + result * (1 - alpha)
-        )
+        result = value * alpha + result * (1 - alpha)
 
     return result
 
 
 def calculate_rsi(values, period=14):
-
     if len(values) <= period:
         return None
 
     changes = [
-        values[i] - values[i - 1]
-        for i in range(1, len(values))
+        values[index] - values[index - 1]
+        for index in range(1, len(values))
     ]
 
     recent = changes[-period:]
 
-    gains = [
-        max(change, 0)
-        for change in recent
+    average_gain = sum(
+        max(change, 0) for change in recent
+    ) / period
+
+    average_loss = sum(
+        max(-change, 0) for change in recent
+    ) / period
+
+    if average_loss == 0:
+        return 100.0 if average_gain > 0 else 50.0
+
+    relative_strength = average_gain / average_loss
+
+    return 100 - (100 / (1 + relative_strength))
+
+
+# -------------------------
+# MARKET DATA
+# -------------------------
+
+def fetch_market_prices():
+    ids = ",".join(
+        item["id"] for item in COINS.values()
+    )
+
+    log(
+        "Requesting current prices and 24h changes from CoinGecko..."
+    )
+
+    data = get_json(
+        f"{COINGECKO_BASE}/coins/markets",
+        params={
+            "vs_currency": "usd",
+            "ids": ids,
+            "price_change_percentage": "24h",
+            "precision": "full",
+        },
+    )
+
+    return {
+        coin["id"]: coin
+        for coin in data
+    }
+
+
+def fetch_hourly_history(coin_id):
+    data = get_json(
+        f"{COINGECKO_BASE}/coins/{coin_id}/market_chart",
+        params={
+            "vs_currency": "usd",
+            "days": "7"
+        },
+    )
+
+    prices = data.get("prices", [])
+
+    return [
+        float(point[1])
+        for point in prices
+        if len(point) >= 2
     ]
 
-    losses = [
-        max(-change, 0)
-        for change in recent
-    ]
 
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+def get_cached_history(state, coin_id):
+    cache = state.setdefault("history_cache", {})
+    item = cache.get(coin_id, {})
+    now = int(time.time())
 
-    if avg_loss == 0:
-        return 100 if avg_gain > 0 else 50
+    if (
+        item.get("fetched_at")
+        and now - int(item["fetched_at"]) < 3600
+    ):
+        values = item.get("closes", [])
 
-    rs = avg_gain / avg_loss
+        if isinstance(values, list) and values:
+            log(
+                f"Using cached historical data for {coin_id}"
+            )
 
-    return 100 - (100 / (1 + rs))
+            return [
+                float(value)
+                for value in values
+            ]
+
+    values = fetch_hourly_history(coin_id)
+
+    cache[coin_id] = {
+        "fetched_at": now,
+        "closes": values
+    }
+
+    return values
 
 
-# =========================
-# MARKET REPORT
-# =========================
-
-def market_report():
-
+def market_report(state):
     lines = [
-        "📊 تقرير أسعار العملات",
-        "المصدر: Binance Spot",
-        "الفاصل الزمني: 5 دقائق",
+        "📊 TAKY CRYPTO SMART BOT",
+        "تقرير السوق — المصدر: CoinGecko",
+        "المؤشرات محسوبة على البيانات التاريخية المتاحة (غالباً ساعية).",
         "",
     ]
 
     successful = 0
+    alerts = state.setdefault("price_alerts", {})
 
-    for name, symbol in COINS.items():
+    try:
+        market_data = fetch_market_prices()
+
+    except Exception as error:
+        log(
+            f"CoinGecko market request failed: "
+            f"{type(error).__name__}: {error}"
+        )
+
+        return (
+            "📊 تقرير السوق\n"
+            "❌ تعذر جلب الأسعار من CoinGecko.\n"
+            f"الخطأ: {type(error).__name__}: {error}\n"
+            "يرجى مراجعة سجل GitHub Actions."
+        )
+
+    for symbol, config in COINS.items():
+        coin_id = config["id"]
+
+        log(
+            f"Processing {symbol} ({coin_id})..."
+        )
+
+        ticker = market_data.get(coin_id)
+
+        if not ticker:
+            lines.append(
+                f"🪙 {symbol}: لم تُرجع CoinGecko بيانات لهذا الأصل."
+            )
+
+            log(
+                f"No market result returned for {symbol}"
+            )
+
+            continue
 
         try:
+            price = float(ticker["current_price"])
 
-            ticker = binance_request(
-                "/api/v3/ticker/price",
-                {"symbol": symbol}
+            change = ticker.get(
+                "price_change_percentage_24h"
             )
 
-            price = float(ticker["price"])
-
-            candles = binance_request(
-                "/api/v3/klines",
-                {
-                    "symbol": symbol,
-                    "interval": "5m",
-                    "limit": 60,
-                }
+            change = (
+                float(change)
+                if change is not None
+                else None
             )
 
-            closes = [
-                float(candle[4])
-                for candle in candles
-            ]
+            ema9 = None
+            ema21 = None
+            rsi = None
+            support = None
+            resistance = None
 
-            highs = [
-                float(candle[2])
-                for candle in candles
-            ]
+            direction = "المؤشرات غير متاحة"
 
-            lows = [
-                float(candle[3])
-                for candle in candles
-            ]
+            try:
+                closes = get_cached_history(
+                    state,
+                    coin_id
+                )
 
-            ema9 = calculate_ema(closes, 9)
-            ema21 = calculate_ema(closes, 21)
-            rsi = calculate_rsi(closes)
+                if len(closes) >= 21:
+                    ema9 = calculate_ema(closes, 9)
+                    ema21 = calculate_ema(closes, 21)
+                    rsi = calculate_rsi(closes, 14)
 
-            support = min(lows[-20:])
-            resistance = max(highs[-20:])
+                    recent = closes[-20:]
 
-            if ema9 is None or ema21 is None or rsi is None:
-                direction = "بيانات غير كافية"
-            elif ema9 > ema21 and price > ema9 and rsi < 70:
-                direction = "ميل صاعد قصير المدى 📈"
-            elif ema9 < ema21 and price < ema9 and rsi > 30:
-                direction = "ميل هابط قصير المدى 📉"
-            else:
-                direction = "محايد / تذبذب ↔️"
+                    support = min(recent)
+                    resistance = max(recent)
 
-            lines.append(
-                f"🪙 {name} ({symbol})\n"
-                f"السعر: {price:.10g} USDT\n"
-                f"الاتجاه: {direction}\n"
-                f"RSI: {rsi:.2f}\n"
-                f"EMA 9: {ema9:.10g}\n"
-                f"EMA 21: {ema21:.10g}\n"
-                f"الدعم التقريبي: {support:.10g}\n"
-                f"المقاومة التقريبية: {resistance:.10g}\n"
+                    if (
+                        ema9 is not None
+                        and ema21 is not None
+                        and rsi is not None
+                    ):
+                        if (
+                            ema9 > ema21
+                            and price > ema9
+                            and rsi < 70
+                        ):
+                            direction = (
+                                "ميل صاعد قصير المدى 📈"
+                            )
+
+                        elif (
+                            ema9 < ema21
+                            and price < ema9
+                            and rsi > 30
+                        ):
+                            direction = (
+                                "ميل هابط قصير المدى 📉"
+                            )
+
+                        else:
+                            direction = (
+                                "محايد / تذبذب ↔️"
+                            )
+
+                else:
+                    log(
+                        f"Not enough historical points for "
+                        f"{symbol}: {len(closes)}"
+                    )
+
+            except Exception as history_error:
+                log(
+                    f"History error {symbol}: "
+                    f"{type(history_error).__name__}: "
+                    f"{history_error}"
+                )
+
+            change_text = (
+                f"{change:+.2f}%"
+                if change is not None
+                else "غير متاح"
             )
+
+            lines.extend([
+                f"🪙 {symbol} — {config['name']}",
+                f"💵 السعر: {price:.10g} USD",
+                f"📊 التغير خلال 24 ساعة: {change_text}",
+                f"🧭 الاتجاه: {direction}",
+
+                (
+                    f"RSI 14: {rsi:.2f}"
+                    if rsi is not None
+                    else "RSI 14: غير متاح"
+                ),
+
+                (
+                    f"EMA 9: {ema9:.10g}"
+                    if ema9 is not None
+                    else "EMA 9: غير متاح"
+                ),
+
+                (
+                    f"EMA 21: {ema21:.10g}"
+                    if ema21 is not None
+                    else "EMA 21: غير متاح"
+                ),
+
+                (
+                    f"الدعم التقريبي: {support:.10g} USD"
+                    if support is not None
+                    else "الدعم: غير متاح"
+                ),
+
+                (
+                    f"المقاومة التقريبية: {resistance:.10g} USD"
+                    if resistance is not None
+                    else "المقاومة: غير متاح"
+                ),
+
+                "",
+            ])
 
             successful += 1
 
-        except requests.HTTPError as error:
-
-            status = (
-                error.response.status_code
-                if error.response is not None
-                else "Unknown"
+            crossed = (
+                change is not None
+                and abs(change) >= PRICE_ALERT_LIMIT
             )
 
-            lines.append(
-                f"🪙 {name}: الزوج غير متاح أو رفض المصدر الطلب "
-                f"(HTTP {status})\n"
+            was_active = bool(
+                alerts.get(symbol, False)
             )
+
+            if crossed and not was_active:
+                direction_text = (
+                    "ارتفاع"
+                    if change > 0
+                    else "انخفاض"
+                )
+
+                alert_message = (
+                    f"🚨 تنبيه حركة سعر\n\n"
+                    f"🪙 {symbol}\n"
+                    f"📍 {direction_text}: "
+                    f"{change:+.2f}% خلال 24 ساعة\n"
+                    f"💵 السعر: {price:.10g} USD\n"
+                    f"المصدر: CoinGecko"
+                )
+
+                send_telegram(alert_message)
+
+                log(
+                    f"Price alert sent for {symbol}"
+                )
+
+            alerts[symbol] = crossed
 
         except Exception as error:
-
-            lines.append(
-                f"🪙 {name}: تعذر جلب البيانات "
-                f"({type(error).__name__})\n"
+            log(
+                f"Market processing error {symbol}: "
+                f"{type(error).__name__}: {error}"
             )
 
-    lines.append(
-        f"العملات التي تم جلب بياناتها: "
+            lines.append(
+                f"🪙 {symbol}: تعذر إكمال التقرير "
+                f"({type(error).__name__})."
+            )
+
+    lines.extend([
+        f"العملات التي جُلب سعرها: "
+        f"{successful}/{len(COINS)}",
+
+        "",
+        "⚠️ المؤشرات الفنية احتمالية وليست توصية تداول.",
+        "⚠️ البوت للمراقبة فقط ولا ينفذ شراء أو بيع.",
+    ])
+
+    log(
+        f"Market report completed: "
         f"{successful}/{len(COINS)}"
-    )
-
-    lines.append(
-        "\n⚠️ هذه مؤشرات فنية احتمالية وليست توصية تداول."
-    )
-
-    lines.append(
-        "⚠️ البوت لا ينفذ أي عمليات شراء أو بيع."
     )
 
     return "\n".join(lines)
 
 
-# =========================
-# NEWS FUNCTIONS
-# =========================
+# -------------------------
+# NEWS
+# -------------------------
 
 def clean_text(value):
-
     value = html.unescape(
         re.sub(r"<[^>]+>", " ", value or "")
     )
 
-    return re.sub(r"\s+", " ", value).strip()
+    return re.sub(
+        r"\s+",
+        " ",
+        value
+    ).strip()
 
 
 def get_publish_date(item):
+    parsed = (
+        item.get("published_parsed")
+        or item.get("updated_parsed")
+    )
+
+    if parsed:
+        try:
+            return datetime(
+                *parsed[:6],
+                tzinfo=timezone.utc
+            )
+
+        except (TypeError, ValueError):
+            pass
 
     raw = (
         item.get("published")
@@ -301,41 +548,89 @@ def get_publish_date(item):
         return None
 
     try:
-
         dt = parsedate_to_datetime(raw)
 
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(
+                tzinfo=timezone.utc
+            )
 
         return dt.astimezone(timezone.utc)
 
     except Exception:
-
         try:
-
-            return datetime.fromisoformat(
+            dt = datetime.fromisoformat(
                 raw.replace("Z", "+00:00")
-            ).astimezone(timezone.utc)
+            )
+
+            if dt.tzinfo is None:
+                dt = dt.replace(
+                    tzinfo=timezone.utc
+                )
+
+            return dt.astimezone(timezone.utc)
 
         except Exception:
-
             return None
 
 
-def news_report():
+def classify_news(text):
+    negative = [
+        "hack", "exploit", "breach", "lawsuit", "ban", "delist",
+        "bankruptcy", "fraud", "attack", "security incident",
+        "investigation", "outage", "suspends",
+    ]
 
+    positive = [
+        "approval", "approved", "partnership", "launch", "listing",
+        "integration", "upgrade", "adoption", "record high",
+    ]
+
+    lowered = text.lower()
+
+    negative_hits = sum(
+        word in lowered
+        for word in negative
+    )
+
+    positive_hits = sum(
+        word in lowered
+        for word in positive
+    )
+
+    if negative_hits > positive_hits:
+        return "سلبية محتملة 🔴"
+
+    if positive_hits > negative_hits:
+        return "إيجابية محتملة 🟢"
+
+    return "غير واضحة / تحتاج قراءة ⚪"
+
+
+def news_report(state):
     now = datetime.now(timezone.utc)
 
-    found = []
+    seen = set(
+        state.get("news", [])
+    )
+
+    candidates = []
 
     for feed_url in RSS_FEEDS:
-
         try:
+            log(
+                f"Reading RSS: {feed_url}"
+            )
 
             feed = feedparser.parse(feed_url)
 
-            for item in feed.entries[:30]:
+            if getattr(feed, "bozo", False):
+                log(
+                    f"RSS warning for {feed_url}: "
+                    f"{getattr(feed, 'bozo_exception', 'unknown')}"
+                )
 
+            for item in feed.entries[:30]:
                 title = clean_text(
                     item.get("title", "")
                 )
@@ -346,20 +641,18 @@ def news_report():
 
                 link = item.get("link", "")
 
-                published = get_publish_date(item)
+                guid = (
+                    item.get("id")
+                    or item.get("guid")
+                    or link
+                    or title
+                )
 
-                if published:
-
-                    age = now - published
-
-                    if (
-                        age > timedelta(minutes=30)
-                        or age < timedelta(minutes=-5)
-                    ):
-                        continue
+                if not title or guid in seen:
+                    continue
 
                 content = (
-                    title + " " + summary
+                    f"{title} {summary}"
                 ).lower()
 
                 matched = [
@@ -368,61 +661,83 @@ def news_report():
                     if word in content
                 ]
 
-                if title and matched:
+                if not matched:
+                    continue
 
-                    found.append({
-                        "score": len(matched),
-                        "date": published,
-                        "title": title,
-                        "summary": summary,
-                        "link": link,
-                        "matched": matched[:5],
-                    })
+                published = get_publish_date(item)
 
-        except Exception:
-            continue
+                if published:
+                    age = now - published
+
+                    if (
+                        age > timedelta(
+                            minutes=NEWS_MAX_AGE_MINUTES
+                        )
+                        or age < timedelta(minutes=-5)
+                    ):
+                        continue
+
+                candidates.append({
+                    "guid": guid,
+                    "title": title,
+                    "summary": summary,
+                    "link": link,
+                    "date": published,
+                    "matched": matched[:5],
+                    "score": len(set(matched)),
+                })
+
+        except Exception as error:
+            log(
+                f"RSS error {feed_url}: "
+                f"{type(error).__name__}: {error}"
+            )
 
     unique = {}
 
-    for item in found:
+    for item in candidates:
+        unique[item["guid"]] = item
 
-        key = item["link"] or item["title"]
-
-        unique[key] = item
-
-    found = sorted(
+    selected = sorted(
         unique.values(),
         key=lambda item: (
             item["score"],
-            item["date"] or datetime.min.replace(
+            item["date"]
+            or datetime.min.replace(
                 tzinfo=timezone.utc
-            )
+            ),
         ),
         reverse=True,
     )[:5]
 
-    if not found:
+    for item in selected:
+        seen.add(
+            item["guid"]
+        )
+
+    state["news"] = list(seen)[-500:]
+
+    if not selected:
+        log(
+            "No new matching news found."
+        )
 
         return (
-            "📰 لا توجد أخبار جديدة مطابقة "
-            "لفلتر الأهمية خلال آخر 30 دقيقة."
+            "📰 الأخبار\n"
+            "لا توجد أخبار جديدة مطابقة للفلتر "
+            "خلال آخر 30 دقيقة."
         )
 
     blocks = []
 
-    for item in found:
-
-        published = item["date"]
-
-        if published:
-
-            stamp = published.strftime(
+    for item in selected:
+        stamp = (
+            item["date"].strftime(
                 "%Y-%m-%d %H:%M UTC"
             )
-
-        else:
-
-            stamp = "وقت النشر غير متاح"
+            if item["date"]
+            else "وقت النشر غير متاح"
+        )
 
         priority = (
             "مرتفعة"
@@ -430,18 +745,24 @@ def news_report():
             else "متوسطة"
         )
 
-        block = (
-            f"🚨 أولوية {priority}\n"
+        sentiment = classify_news(
+            item["title"] + " " + item["summary"]
+        )
+
+        blocks.append(
+            f"🚨 أولوية {priority} — {sentiment}\n"
             f"{item['title']}\n"
             f"وقت النشر: {stamp}\n"
             f"الملخص: "
-            f"{(item['summary'] or 'لا يوجد ملخص')[:300]}\n"
+            f"{(item['summary'] or 'لا يوجد ملخص')[:280]}\n"
             f"الكلمات المرتبطة: "
             f"{', '.join(item['matched'])}\n"
             f"المصدر: {item['link']}"
         )
 
-        blocks.append(block)
+    log(
+        f"Selected {len(selected)} news items."
+    )
 
     return (
         "📰 أخبار العملات الرقمية\n\n"
@@ -449,34 +770,55 @@ def news_report():
     )
 
 
-# =========================
+# -------------------------
 # MAIN
-# =========================
+# -------------------------
 
 def main():
-
-    print("Starting Crypto Monitor...", flush=True)
+    log(
+        "Starting TAKY CRYPTO SMART BOT..."
+    )
 
     if not TOKEN or not CHAT_ID:
-        raise RuntimeError("Telegram secrets are missing.")
+        raise RuntimeError(
+            "Telegram secrets are missing."
+        )
 
-    print("Telegram settings OK", flush=True)
+    state = load_state()
 
-    print("Fetching market data...", flush=True)
-    market = market_report()
-    print("Market report completed.", flush=True)
+    log(
+        "Fetching market report..."
+    )
 
-    print("Fetching news...", flush=True)
-    news = news_report()
-    print("News report completed.", flush=True)
+    market = market_report(state)
 
-    message = market + "\n\n" + news
+    log(
+        "Fetching news report..."
+    )
 
-    print("Sending Telegram message...", flush=True)
+    news = news_report(state)
+
+    message = (
+        market
+        + "\n\n"
+        + news
+    )
+
+    log(
+        "Sending Telegram report..."
+    )
+
     send_telegram(message)
 
-    print("Telegram message sent successfully.", flush=True)
-    print("Bot finished successfully.", flush=True)
+    save_state(state)
+
+    log(
+        "Telegram report sent successfully."
+    )
+
+    log(
+        "TAKY CRYPTO SMART BOT finished successfully."
+    )
 
 
 if __name__ == "__main__":
