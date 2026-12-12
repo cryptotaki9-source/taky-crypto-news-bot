@@ -1,161 +1,307 @@
 # -*- coding: utf-8 -*-
+
 import os
 import re
 import html
 import requests
 import feedparser
+
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
+
+
+# =========================
+# SETTINGS
+# =========================
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-SYMBOLS = ["BTCUSDT", "XRPUSDT", "PROMUSDT", "BNBUSDT", "ETHUSDT", "EVAAUSDT"]
-BASE = "https://fapi.binance.com"
-TG = f"https://api.telegram.org/bot{TOKEN}"
+BASE = "https://data-api.binance.vision"
+TELEGRAM_URL = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
-RSS = [
+COINS = {
+    "BTC": "BTCUSDT",
+    "XRP": "XRPUSDT",
+    "PROM": "PROMUSDT",
+    "BNB": "BNBUSDT",
+    "ETH": "ETHUSDT",
+    "EVAA": "EVAAUSDT",
+}
+
+RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "https://cointelegraph.com/rss",
     "https://decrypt.co/feed",
 ]
 
-KEYWORDS = (
-    "sec", "etf", "approval", "reject", "lawsuit", "court", "regulation",
-    "ban", "hack", "exploit", "security", "breach", "stolen", "outage",
-    "bankruptcy", "liquidation", "exchange", "listing", "delisting",
-    "partnership", "acquisition", "launch", "upgrade", "mainnet", "fed",
-    "federal reserve", "inflation", "interest rate", "bitcoin", "ethereum",
-    "ripple", "xrp", "binance", "prom", "evaa"
-)
+KEYWORDS = [
+    "bitcoin", "btc", "ethereum", "eth", "xrp", "ripple",
+    "bnb", "binance", "prom", "evaa",
+    "sec", "etf", "fed", "federal reserve",
+    "interest rate", "inflation",
+    "hack", "exploit", "security", "breach",
+    "listing", "delisting", "partnership",
+    "lawsuit", "regulation", "approval",
+    "liquidation", "bankruptcy", "upgrade",
+    "mainnet", "launch", "acquisition",
+]
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "CryptoNewsMonitor/1.0"})
+
+SESSION.headers.update({
+    "User-Agent": "Mozilla/5.0 CryptoMonitor/2.0"
+})
 
 
-def tg_send(message):
+# =========================
+# TELEGRAM
+# =========================
+
+def send_telegram(message):
+
     if not TOKEN or not CHAT_ID:
-        raise RuntimeError("Missing Telegram secrets")
+        raise RuntimeError(
+            "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID"
+        )
+
+    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
     response = SESSION.post(
-        f"{TG}/sendMessage",
+        url,
         data={
             "chat_id": CHAT_ID,
-            "text": message[:3900],
-            "disable_web_page_preview": True
+            "text": message,
+            "disable_web_page_preview": True,
         },
-        timeout=20,
+        timeout=25,
     )
+
     response.raise_for_status()
 
-    if not response.json().get("ok"):
-        raise RuntimeError("Telegram API error")
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram error: {result}")
+
+    return True
 
 
-def binance(path, params):
-    r = SESSION.get(BASE + path, params=params, timeout=20)
-    r.raise_for_status()
-    return r.json()
+# =========================
+# BINANCE PUBLIC DATA
+# =========================
+
+def binance_request(endpoint, params):
+
+    url = BASE + endpoint
+
+    response = SESSION.get(
+        url,
+        params=params,
+        timeout=20,
+    )
+
+    response.raise_for_status()
+
+    return response.json()
 
 
-def ema(values, period):
+# =========================
+# TECHNICAL INDICATORS
+# =========================
+
+def calculate_ema(values, period):
+
     if len(values) < period:
-        return sum(values) / len(values)
+        return None
 
     alpha = 2 / (period + 1)
-    value = sum(values[:period]) / period
 
-    for x in values[period:]:
-        value = x * alpha + value * (1 - alpha)
+    result = sum(values[:period]) / period
 
-    return value
+    for value in values[period:]:
+        result = (
+            value * alpha
+            + result * (1 - alpha)
+        )
+
+    return result
 
 
-def rsi(values, period=14):
+def calculate_rsi(values, period=14):
+
+    if len(values) <= period:
+        return None
+
     changes = [
         values[i] - values[i - 1]
         for i in range(1, len(values))
     ]
 
     recent = changes[-period:]
-    gains = sum(max(x, 0) for x in recent) / period
-    losses = sum(max(-x, 0) for x in recent) / period
 
-    if losses == 0:
-        return 100.0 if gains else 50.0
+    gains = [
+        max(change, 0)
+        for change in recent
+    ]
 
-    rs = gains / losses
-    return 100 - 100 / (1 + rs)
+    losses = [
+        max(-change, 0)
+        for change in recent
+    ]
 
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+
+    if avg_loss == 0:
+        return 100 if avg_gain > 0 else 50
+
+    rs = avg_gain / avg_loss
+
+    return 100 - (100 / (1 + rs))
+
+
+# =========================
+# MARKET REPORT
+# =========================
 
 def market_report():
-    lines = ["📊 متابعة أسعار Binance Futures"]
 
-    for symbol in SYMBOLS:
+    lines = [
+        "📊 تقرير أسعار العملات",
+        "المصدر: Binance Spot",
+        "الفاصل الزمني: 5 دقائق",
+        "",
+    ]
+
+    successful = 0
+
+    for name, symbol in COINS.items():
+
         try:
-            p = float(
-                binance("/fapi/v1/ticker/price", {"symbol": symbol})["price"]
+
+            ticker = binance_request(
+                "/api/v3/ticker/price",
+                {"symbol": symbol}
             )
 
-            candles = binance("/fapi/v1/klines", {
-                "symbol": symbol,
-                "interval": "5m",
-                "limit": 60
-            })
+            price = float(ticker["price"])
 
-            closes = [float(c[4]) for c in candles]
-            highs = [float(c[2]) for c in candles]
-            lows = [float(c[3]) for c in candles]
+            candles = binance_request(
+                "/api/v3/klines",
+                {
+                    "symbol": symbol,
+                    "interval": "5m",
+                    "limit": 60,
+                }
+            )
 
-            e9 = ema(closes, 9)
-            e21 = ema(closes, 21)
-            strength = rsi(closes)
+            closes = [
+                float(candle[4])
+                for candle in candles
+            ]
+
+            highs = [
+                float(candle[2])
+                for candle in candles
+            ]
+
+            lows = [
+                float(candle[3])
+                for candle in candles
+            ]
+
+            ema9 = calculate_ema(closes, 9)
+            ema21 = calculate_ema(closes, 21)
+            rsi = calculate_rsi(closes)
 
             support = min(lows[-20:])
             resistance = max(highs[-20:])
 
-            if e9 > e21 and p > e9 and strength < 70:
-                bias = "ميل صاعد قصير المدى"
-            elif e9 < e21 and p < e9 and strength > 30:
-                bias = "ميل هابط قصير المدى"
+            if ema9 is None or ema21 is None or rsi is None:
+                direction = "بيانات غير كافية"
+            elif ema9 > ema21 and price > ema9 and rsi < 70:
+                direction = "ميل صاعد قصير المدى 📈"
+            elif ema9 < ema21 and price < ema9 and rsi > 30:
+                direction = "ميل هابط قصير المدى 📉"
             else:
-                bias = "محايد / متذبذب"
+                direction = "محايد / تذبذب ↔️"
 
             lines.append(
-                f"\n{symbol}: {p:.10g} USDT\n"
-                f"الاتجاه: {bias}\n"
-                f"RSI: {strength:.1f}\n"
-                f"EMA9: {e9:.8g}\n"
-                f"EMA21: {e21:.8g}\n"
-                f"الدعم التقريبي: {support:.8g}\n"
-                f"المقاومة التقريبية: {resistance:.8g}"
+                f"🪙 {name} ({symbol})\n"
+                f"السعر: {price:.10g} USDT\n"
+                f"الاتجاه: {direction}\n"
+                f"RSI: {rsi:.2f}\n"
+                f"EMA 9: {ema9:.10g}\n"
+                f"EMA 21: {ema21:.10g}\n"
+                f"الدعم التقريبي: {support:.10g}\n"
+                f"المقاومة التقريبية: {resistance:.10g}\n"
             )
 
-        except Exception as exc:
+            successful += 1
+
+        except requests.HTTPError as error:
+
+            status = (
+                error.response.status_code
+                if error.response is not None
+                else "Unknown"
+            )
+
             lines.append(
-                f"\n{symbol}: تعذر جلب البيانات ({type(exc).__name__})"
+                f"🪙 {name}: الزوج غير متاح أو رفض المصدر الطلب "
+                f"(HTTP {status})\n"
+            )
+
+        except Exception as error:
+
+            lines.append(
+                f"🪙 {name}: تعذر جلب البيانات "
+                f"({type(error).__name__})\n"
             )
 
     lines.append(
-        "\n⚠️ التحليل احتمالي وليس ضمانًا. "
-        "البوت لا يفتح ولا يغلق أي صفقة."
+        f"العملات التي تم جلب بياناتها: "
+        f"{successful}/{len(COINS)}"
+    )
+
+    lines.append(
+        "\n⚠️ هذه مؤشرات فنية احتمالية وليست توصية تداول."
+    )
+
+    lines.append(
+        "⚠️ البوت لا ينفذ أي عمليات شراء أو بيع."
     )
 
     return "\n".join(lines)
 
 
-def clean(value):
-    value = html.unescape(re.sub(r"<[^>]+>", " ", value or ""))
+# =========================
+# NEWS FUNCTIONS
+# =========================
+
+def clean_text(value):
+
+    value = html.unescape(
+        re.sub(r"<[^>]+>", " ", value or "")
+    )
+
     return re.sub(r"\s+", " ", value).strip()
 
 
-def published_at(entry):
-    raw = entry.get("published") or entry.get("updated") or ""
+def get_publish_date(item):
+
+    raw = (
+        item.get("published")
+        or item.get("updated")
+        or ""
+    )
 
     if not raw:
         return None
 
     try:
+
         dt = parsedate_to_datetime(raw)
 
         if dt.tzinfo is None:
@@ -164,51 +310,74 @@ def published_at(entry):
         return dt.astimezone(timezone.utc)
 
     except Exception:
+
         try:
+
             return datetime.fromisoformat(
                 raw.replace("Z", "+00:00")
             ).astimezone(timezone.utc)
+
         except Exception:
+
             return None
 
 
 def news_report():
+
     now = datetime.now(timezone.utc)
+
     found = []
 
-    for url in RSS:
+    for feed_url in RSS_FEEDS:
+
         try:
-            feed = feedparser.parse(url)
+
+            feed = feedparser.parse(feed_url)
 
             for item in feed.entries[:30]:
-                title = clean(item.get("title", ""))
-                summary = clean(
-                    item.get("summary", item.get("description", ""))
+
+                title = clean_text(
+                    item.get("title", "")
                 )
+
+                summary = clean_text(
+                    item.get("summary", "")
+                )
+
                 link = item.get("link", "")
-                dt = published_at(item)
 
-                if dt and (
-                    now - dt > timedelta(minutes=20)
-                    or dt > now + timedelta(minutes=5)
-                ):
-                    continue
+                published = get_publish_date(item)
 
-                text = (title + " " + summary).lower()
-                hits = [
-                    word for word in KEYWORDS
-                    if word in text
+                if published:
+
+                    age = now - published
+
+                    if (
+                        age > timedelta(minutes=30)
+                        or age < timedelta(minutes=-5)
+                    ):
+                        continue
+
+                content = (
+                    title + " " + summary
+                ).lower()
+
+                matched = [
+                    word
+                    for word in KEYWORDS
+                    if word in content
                 ]
 
-                if title and hits:
-                    found.append((
-                        len(hits),
-                        dt or datetime.min.replace(tzinfo=timezone.utc),
-                        title,
-                        summary,
-                        link,
-                        hits[:4]
-                    ))
+                if title and matched:
+
+                    found.append({
+                        "score": len(matched),
+                        "date": published,
+                        "title": title,
+                        "summary": summary,
+                        "link": link,
+                        "matched": matched[:5],
+                    })
 
         except Exception:
             continue
@@ -216,47 +385,105 @@ def news_report():
     unique = {}
 
     for item in found:
-        unique[item[4] or item[2]] = item
+
+        key = item["link"] or item["title"]
+
+        unique[key] = item
 
     found = sorted(
         unique.values(),
-        key=lambda x: (x[0], x[1]),
-        reverse=True
+        key=lambda item: (
+            item["score"],
+            item["date"] or datetime.min.replace(
+                tzinfo=timezone.utc
+            )
+        ),
+        reverse=True,
     )[:5]
 
     if not found:
-        return "📰 لم يظهر خبر جديد يطابق فلتر الأهمية خلال آخر 20 دقيقة."
+
+        return (
+            "📰 لا توجد أخبار جديدة مطابقة "
+            "لفلتر الأهمية خلال آخر 30 دقيقة."
+        )
 
     blocks = []
 
-    for score, dt, title, summary, link, hits in found:
-        stamp = (
-            dt.strftime("%Y-%m-%d %H:%M UTC")
-            if dt.year > 1970
-            else "وقت النشر غير متاح"
+    for item in found:
+
+        published = item["date"]
+
+        if published:
+
+            stamp = published.strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+
+        else:
+
+            stamp = "وقت النشر غير متاح"
+
+        priority = (
+            "مرتفعة"
+            if item["score"] >= 3
+            else "متوسطة"
         )
 
-        blocks.append(
-            f"🚨 {'أولوية مرتفعة' if score >= 3 else 'أولوية متوسطة'}\n"
-            f"{title}\n"
+        block = (
+            f"🚨 أولوية {priority}\n"
+            f"{item['title']}\n"
             f"وقت النشر: {stamp}\n"
-            f"الملخص: {(summary or 'لا يوجد ملخص متاح')[:350]}\n"
-            f"مرتبط بـ: {', '.join(hits)}\n"
-            f"المصدر: {link}"
+            f"الملخص: "
+            f"{(item['summary'] or 'لا يوجد ملخص')[:300]}\n"
+            f"الكلمات المرتبطة: "
+            f"{', '.join(item['matched'])}\n"
+            f"المصدر: {item['link']}"
         )
 
-    return "📰 أخبار كريبتو جديدة\n\n" + "\n\n──────────\n\n".join(blocks)
+        blocks.append(block)
 
+    return (
+        "📰 أخبار العملات الرقمية\n\n"
+        + "\n\n────────────\n\n".join(blocks)
+    )
+
+
+# =========================
+# MAIN
+# =========================
 
 def main():
+
+    print("Starting Crypto Monitor...")
+
     if not TOKEN or not CHAT_ID:
+
         raise RuntimeError(
-            "أضف TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في GitHub Secrets."
+            "Telegram secrets are missing."
         )
 
-    message = market_report() + "\n\n" + news_report()
-    tg_send(message)
+    market = market_report()
+
+    print("Market report completed.")
+
+    news = news_report()
+
+    print("News report completed.")
+
+    message = (
+        market
+        + "\n\n"
+        + news
+    )
+
+    send_telegram(message)
+
+    print("Telegram message sent successfully.")
+
+    print("Bot finished successfully.")
 
 
 if __name__ == "__main__":
+
     main()
