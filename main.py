@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 TAKY CRYPTO SMART BOT
-Price data: CoinGecko API
-News: CoinDesk, Cointelegraph, Decrypt
-Indicators: hourly EMA 9/21, RSI 14, support/resistance
+CoinGecko prices, technical indicators, crypto news,
+global stock market opening/closing alerts.
 Monitoring only: no trading orders are placed.
 """
 
@@ -16,6 +15,7 @@ import requests
 import feedparser
 
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from email.utils import parsedate_to_datetime
 
 # -------------------------
@@ -25,7 +25,6 @@ from email.utils import parsedate_to_datetime
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-# Optional CoinGecko Demo API key.
 COINGECKO_API_KEY = os.getenv("COINGECKO_API_KEY", "").strip()
 COINGECKO_BASE = "https://api.coingecko.com/api/v3"
 
@@ -42,6 +41,7 @@ PRICE_ALERT_LIMIT = 5.0
 STATE_FILE = "seen.json"
 NEWS_MAX_AGE_MINUTES = 30
 REQUEST_TIMEOUT = 25
+MARKET_ALERT_WINDOW_MINUTES = 20
 
 RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -122,6 +122,7 @@ def send_telegram(message):
         )
 
         response.raise_for_status()
+
         result = response.json()
 
         if not result.get("ok"):
@@ -140,6 +141,7 @@ def load_state():
 
     state.setdefault("news", [])
     state.setdefault("price_alerts", {})
+    state.setdefault("market_events_sent", [])
 
     return state
 
@@ -160,10 +162,14 @@ def calculate_ema(values, period):
         return None
 
     alpha = 2 / (period + 1)
+
     result = sum(values[:period]) / period
 
     for value in values[period:]:
-        result = value * alpha + result * (1 - alpha)
+        result = (
+            value * alpha
+            + result * (1 - alpha)
+        )
 
     return result
 
@@ -179,13 +185,15 @@ def calculate_rsi(values, period=14):
 
     recent = changes[-period:]
 
-    average_gain = sum(
-        max(change, 0) for change in recent
-    ) / period
+    average_gain = (
+        sum(max(change, 0) for change in recent)
+        / period
+    )
 
-    average_loss = sum(
-        max(-change, 0) for change in recent
-    ) / period
+    average_loss = (
+        sum(max(-change, 0) for change in recent)
+        / period
+    )
 
     if average_loss == 0:
         return 100.0 if average_gain > 0 else 50.0
@@ -204,9 +212,7 @@ def fetch_market_prices():
         item["id"] for item in COINS.values()
     )
 
-    log(
-        "Requesting current prices and 24h changes from CoinGecko..."
-    )
+    log("Requesting current prices from CoinGecko...")
 
     data = get_json(
         f"{COINGECKO_BASE}/coins/markets",
@@ -244,7 +250,9 @@ def fetch_hourly_history(coin_id):
 
 def get_cached_history(state, coin_id):
     cache = state.setdefault("history_cache", {})
+
     item = cache.get(coin_id, {})
+
     now = int(time.time())
 
     if (
@@ -254,9 +262,7 @@ def get_cached_history(state, coin_id):
         values = item.get("closes", [])
 
         if isinstance(values, list) and values:
-            log(
-                f"Using cached historical data for {coin_id}"
-            )
+            log(f"Using cached history for {coin_id}")
 
             return [
                 float(value)
@@ -277,11 +283,12 @@ def market_report(state):
     lines = [
         "📊 TAKY CRYPTO SMART BOT",
         "تقرير السوق — المصدر: CoinGecko",
-        "المؤشرات محسوبة على البيانات التاريخية المتاحة (غالباً ساعية).",
+        "المؤشرات محسوبة على البيانات التاريخية المتاحة.",
         "",
     ]
 
     successful = 0
+
     alerts = state.setdefault("price_alerts", {})
 
     try:
@@ -289,35 +296,28 @@ def market_report(state):
 
     except Exception as error:
         log(
-            f"CoinGecko market request failed: "
+            f"CoinGecko error: "
             f"{type(error).__name__}: {error}"
         )
 
         return (
             "📊 تقرير السوق\n"
             "❌ تعذر جلب الأسعار من CoinGecko.\n"
-            f"الخطأ: {type(error).__name__}: {error}\n"
-            "يرجى مراجعة سجل GitHub Actions."
+            f"الخطأ: {type(error).__name__}: {error}"
         )
 
     for symbol, config in COINS.items():
+
         coin_id = config["id"]
 
-        log(
-            f"Processing {symbol} ({coin_id})..."
-        )
+        log(f"Processing {symbol}...")
 
         ticker = market_data.get(coin_id)
 
         if not ticker:
             lines.append(
-                f"🪙 {symbol}: لم تُرجع CoinGecko بيانات لهذا الأصل."
+                f"🪙 {symbol}: لم تُرجع CoinGecko بيانات."
             )
-
-            log(
-                f"No market result returned for {symbol}"
-            )
-
             continue
 
         try:
@@ -348,8 +348,10 @@ def market_report(state):
                 )
 
                 if len(closes) >= 21:
+
                     ema9 = calculate_ema(closes, 9)
                     ema21 = calculate_ema(closes, 21)
+
                     rsi = calculate_rsi(closes, 14)
 
                     recent = closes[-20:]
@@ -362,39 +364,27 @@ def market_report(state):
                         and ema21 is not None
                         and rsi is not None
                     ):
+
                         if (
                             ema9 > ema21
                             and price > ema9
                             and rsi < 70
                         ):
-                            direction = (
-                                "ميل صاعد قصير المدى 📈"
-                            )
+                            direction = "ميل صاعد 📈"
 
                         elif (
                             ema9 < ema21
                             and price < ema9
                             and rsi > 30
                         ):
-                            direction = (
-                                "ميل هابط قصير المدى 📉"
-                            )
+                            direction = "ميل هابط 📉"
 
                         else:
-                            direction = (
-                                "محايد / تذبذب ↔️"
-                            )
-
-                else:
-                    log(
-                        f"Not enough historical points for "
-                        f"{symbol}: {len(closes)}"
-                    )
+                            direction = "محايد / تذبذب ↔️"
 
             except Exception as history_error:
                 log(
                     f"History error {symbol}: "
-                    f"{type(history_error).__name__}: "
                     f"{history_error}"
                 )
 
@@ -455,6 +445,7 @@ def market_report(state):
             )
 
             if crossed and not was_active:
+
                 direction_text = (
                     "ارتفاع"
                     if change > 0
@@ -464,46 +455,275 @@ def market_report(state):
                 alert_message = (
                     f"🚨 تنبيه حركة سعر\n\n"
                     f"🪙 {symbol}\n"
-                    f"📍 {direction_text}: "
-                    f"{change:+.2f}% خلال 24 ساعة\n"
+                    f"📍 {direction_text}: {change:+.2f}% خلال 24 ساعة\n"
                     f"💵 السعر: {price:.10g} USD\n"
                     f"المصدر: CoinGecko"
                 )
 
                 send_telegram(alert_message)
 
-                log(
-                    f"Price alert sent for {symbol}"
-                )
+                log(f"Price alert sent for {symbol}")
 
             alerts[symbol] = crossed
 
         except Exception as error:
+
             log(
                 f"Market processing error {symbol}: "
                 f"{type(error).__name__}: {error}"
             )
 
             lines.append(
-                f"🪙 {symbol}: تعذر إكمال التقرير "
-                f"({type(error).__name__})."
+                f"🪙 {symbol}: تعذر إكمال التقرير."
             )
 
     lines.extend([
-        f"العملات التي جُلب سعرها: "
-        f"{successful}/{len(COINS)}",
-
+        f"العملات التي جُلب سعرها: {successful}/{len(COINS)}",
         "",
         "⚠️ المؤشرات الفنية احتمالية وليست توصية تداول.",
         "⚠️ البوت للمراقبة فقط ولا ينفذ شراء أو بيع.",
     ])
 
-    log(
-        f"Market report completed: "
-        f"{successful}/{len(COINS)}"
+    return "\n".join(lines)
+
+
+# -------------------------
+# GLOBAL MARKET OPEN/CLOSE ALERTS
+# -------------------------
+
+STOCK_MARKETS = [
+
+    {
+        "key": "tokyo",
+        "name": "طوكيو (اليابان)",
+        "timezone": "Asia/Tokyo",
+        "open": "09:00",
+        "close": "15:00"
+    },
+
+    {
+        "key": "shanghai",
+        "name": "شنغهاي (الصين)",
+        "timezone": "Asia/Shanghai",
+        "open": "09:30",
+        "close": "15:00"
+    },
+
+    {
+        "key": "hong_kong",
+        "name": "هونغ كونغ",
+        "timezone": "Asia/Hong_Kong",
+        "open": "09:30",
+        "close": "16:00"
+    },
+
+    {
+        "key": "london",
+        "name": "لندن (بريطانيا)",
+        "timezone": "Europe/London",
+        "open": "08:00",
+        "close": "16:30"
+    },
+
+    {
+        "key": "frankfurt",
+        "name": "فرانكفورت (ألمانيا)",
+        "timezone": "Europe/Berlin",
+        "open": "09:00",
+        "close": "17:30"
+    },
+
+    {
+        "key": "paris",
+        "name": "باريس (فرنسا)",
+        "timezone": "Europe/Paris",
+        "open": "09:00",
+        "close": "17:30"
+    },
+
+    {
+        "key": "new_york",
+        "name": "نيويورك (NYSE)",
+        "timezone": "America/New_York",
+        "open": "09:30",
+        "close": "16:00"
+    },
+
+    {
+        "key": "nasdaq",
+        "name": "ناسداك (الولايات المتحدة)",
+        "timezone": "America/New_York",
+        "open": "09:30",
+        "close": "16:00"
+    },
+]
+
+
+def market_event_candidates(now_utc):
+
+    events = []
+
+    for market in STOCK_MARKETS:
+
+        local_now = now_utc.astimezone(
+            ZoneInfo(market["timezone"])
+        )
+
+        if local_now.weekday() >= 5:
+            continue
+
+        for event_type, clock in (
+            ("OPEN", market["open"]),
+            ("CLOSE", market["close"])
+        ):
+
+            hour, minute = map(
+                int,
+                clock.split(":")
+            )
+
+            event_local = datetime(
+                local_now.year,
+                local_now.month,
+                local_now.day,
+                hour,
+                minute,
+                tzinfo=ZoneInfo(market["timezone"])
+            )
+
+            events.append({
+                "key": (
+                    f"{market['key']}:{event_type}:"
+                    f"{local_now.date().isoformat()}"
+                ),
+                "name": market["name"],
+                "type": event_type,
+                "time_utc": event_local.astimezone(
+                    timezone.utc
+                ),
+                "local_clock": clock,
+            })
+
+    # Forex: Sunday 17:00 to Friday 17:00 New York time.
+
+    ny_now = now_utc.astimezone(
+        ZoneInfo("America/New_York")
     )
 
-    return "\n".join(lines)
+    if ny_now.weekday() == 6:
+        forex_clock = "17:00"
+        forex_type = "OPEN"
+
+    elif ny_now.weekday() == 4:
+        forex_clock = "17:00"
+        forex_type = "CLOSE"
+
+    else:
+        forex_clock = None
+        forex_type = None
+
+    if forex_clock:
+
+        hour, minute = map(
+            int,
+            forex_clock.split(":")
+        )
+
+        forex_local = datetime(
+            ny_now.year,
+            ny_now.month,
+            ny_now.day,
+            hour,
+            minute,
+            tzinfo=ZoneInfo("America/New_York")
+        )
+
+        events.append({
+            "key": (
+                f"forex:{forex_type}:"
+                f"{ny_now.date().isoformat()}"
+            ),
+            "name": "سوق الفوركس العالمي",
+            "type": forex_type,
+            "time_utc": forex_local.astimezone(
+                timezone.utc
+            ),
+            "local_clock": forex_clock,
+        })
+
+    return events
+
+
+def check_market_events(state):
+
+    now_utc = datetime.now(timezone.utc)
+
+    sent = set(
+        state.get("market_events_sent", [])
+    )
+
+    newly_sent = []
+
+    for event in market_event_candidates(now_utc):
+
+        event_key = event["key"]
+
+        if event_key in sent:
+            continue
+
+        minutes_after = (
+            now_utc - event["time_utc"]
+        ).total_seconds() / 60
+
+        if 0 <= minutes_after <= MARKET_ALERT_WINDOW_MINUTES:
+
+            is_open = event["type"] == "OPEN"
+
+            label = (
+                "افتتاح"
+                if is_open
+                else "إغلاق"
+            )
+
+            emoji = (
+                "🟢"
+                if is_open
+                else "🔴"
+            )
+
+            tunisia_time = event["time_utc"].astimezone(
+                ZoneInfo("Africa/Tunis")
+            )
+
+            message = (
+                f"🔔 TAKY MARKET ALERT\n\n"
+                f"{emoji} {label} {event['name']}\n"
+                f"🕒 التوقيت في تونس: "
+                f"{tunisia_time.strftime('%H:%M')}\n"
+                f"📅 التاريخ: "
+                f"{tunisia_time.strftime('%Y-%m-%d')}\n"
+                f"🌍 توقيت السوق المحلي: "
+                f"{event['local_clock']}\n"
+                f"ℹ️ تنبيه حسب ساعات التداول المعتادة."
+            )
+
+            send_telegram(message)
+
+            sent.add(event_key)
+            newly_sent.append(event_key)
+
+            log(
+                f"Market {event['type']} alert sent: "
+                f"{event['name']}"
+            )
+
+    state["market_events_sent"] = list(sent)[-1000:]
+
+    if not newly_sent:
+        log(
+            "No market opening/closing event "
+            "in the alert window."
+        )
 
 
 # -------------------------
@@ -511,24 +731,23 @@ def market_report(state):
 # -------------------------
 
 def clean_text(value):
+
     value = html.unescape(
         re.sub(r"<[^>]+>", " ", value or "")
     )
 
-    return re.sub(
-        r"\s+",
-        " ",
-        value
-    ).strip()
+    return re.sub(r"\s+", " ", value).strip()
 
 
 def get_publish_date(item):
+
     parsed = (
         item.get("published_parsed")
         or item.get("updated_parsed")
     )
 
     if parsed:
+
         try:
             return datetime(
                 *parsed[:6],
@@ -548,25 +767,24 @@ def get_publish_date(item):
         return None
 
     try:
+
         dt = parsedate_to_datetime(raw)
 
         if dt.tzinfo is None:
-            dt = dt.replace(
-                tzinfo=timezone.utc
-            )
+            dt = dt.replace(tzinfo=timezone.utc)
 
         return dt.astimezone(timezone.utc)
 
     except Exception:
+
         try:
+
             dt = datetime.fromisoformat(
                 raw.replace("Z", "+00:00")
             )
 
             if dt.tzinfo is None:
-                dt = dt.replace(
-                    tzinfo=timezone.utc
-                )
+                dt = dt.replace(tzinfo=timezone.utc)
 
             return dt.astimezone(timezone.utc)
 
@@ -575,15 +793,18 @@ def get_publish_date(item):
 
 
 def classify_news(text):
+
     negative = [
-        "hack", "exploit", "breach", "lawsuit", "ban", "delist",
-        "bankruptcy", "fraud", "attack", "security incident",
+        "hack", "exploit", "breach", "lawsuit",
+        "ban", "delist", "bankruptcy", "fraud",
+        "attack", "security incident",
         "investigation", "outage", "suspends",
     ]
 
     positive = [
-        "approval", "approved", "partnership", "launch", "listing",
-        "integration", "upgrade", "adoption", "record high",
+        "approval", "approved", "partnership",
+        "launch", "listing", "integration",
+        "upgrade", "adoption", "record high",
     ]
 
     lowered = text.lower()
@@ -608,29 +829,30 @@ def classify_news(text):
 
 
 def news_report(state):
+
     now = datetime.now(timezone.utc)
 
-    seen = set(
-        state.get("news", [])
-    )
+    seen = set(state.get("news", []))
 
     candidates = []
 
     for feed_url in RSS_FEEDS:
+
         try:
-            log(
-                f"Reading RSS: {feed_url}"
-            )
+
+            log(f"Reading RSS: {feed_url}")
 
             feed = feedparser.parse(feed_url)
 
             if getattr(feed, "bozo", False):
+
                 log(
                     f"RSS warning for {feed_url}: "
                     f"{getattr(feed, 'bozo_exception', 'unknown')}"
                 )
 
             for item in feed.entries[:30]:
+
                 title = clean_text(
                     item.get("title", "")
                 )
@@ -649,177 +871,4 @@ def news_report(state):
                 )
 
                 if not title or guid in seen:
-                    continue
-
-                content = (
-                    f"{title} {summary}"
-                ).lower()
-
-                matched = [
-                    word
-                    for word in KEYWORDS
-                    if word in content
-                ]
-
-                if not matched:
-                    continue
-
-                published = get_publish_date(item)
-
-                if published:
-                    age = now - published
-
-                    if (
-                        age > timedelta(
-                            minutes=NEWS_MAX_AGE_MINUTES
-                        )
-                        or age < timedelta(minutes=-5)
-                    ):
-                        continue
-
-                candidates.append({
-                    "guid": guid,
-                    "title": title,
-                    "summary": summary,
-                    "link": link,
-                    "date": published,
-                    "matched": matched[:5],
-                    "score": len(set(matched)),
-                })
-
-        except Exception as error:
-            log(
-                f"RSS error {feed_url}: "
-                f"{type(error).__name__}: {error}"
-            )
-
-    unique = {}
-
-    for item in candidates:
-        unique[item["guid"]] = item
-
-    selected = sorted(
-        unique.values(),
-        key=lambda item: (
-            item["score"],
-            item["date"]
-            or datetime.min.replace(
-                tzinfo=timezone.utc
-            ),
-        ),
-        reverse=True,
-    )[:5]
-
-    for item in selected:
-        seen.add(
-            item["guid"]
-        )
-
-    state["news"] = list(seen)[-500:]
-
-    if not selected:
-        log(
-            "No new matching news found."
-        )
-
-        return (
-            "📰 الأخبار\n"
-            "لا توجد أخبار جديدة مطابقة للفلتر "
-            "خلال آخر 30 دقيقة."
-        )
-
-    blocks = []
-
-    for item in selected:
-        stamp = (
-            item["date"].strftime(
-                "%Y-%m-%d %H:%M UTC"
-            )
-            if item["date"]
-            else "وقت النشر غير متاح"
-        )
-
-        priority = (
-            "مرتفعة"
-            if item["score"] >= 3
-            else "متوسطة"
-        )
-
-        sentiment = classify_news(
-            item["title"] + " " + item["summary"]
-        )
-
-        blocks.append(
-            f"🚨 أولوية {priority} — {sentiment}\n"
-            f"{item['title']}\n"
-            f"وقت النشر: {stamp}\n"
-            f"الملخص: "
-            f"{(item['summary'] or 'لا يوجد ملخص')[:280]}\n"
-            f"الكلمات المرتبطة: "
-            f"{', '.join(item['matched'])}\n"
-            f"المصدر: {item['link']}"
-        )
-
-    log(
-        f"Selected {len(selected)} news items."
-    )
-
-    return (
-        "📰 أخبار العملات الرقمية\n\n"
-        + "\n\n────────────\n\n".join(blocks)
-    )
-
-
-# -------------------------
-# MAIN
-# -------------------------
-
-def main():
-    log(
-        "Starting TAKY CRYPTO SMART BOT..."
-    )
-
-    if not TOKEN or not CHAT_ID:
-        raise RuntimeError(
-            "Telegram secrets are missing."
-        )
-
-    state = load_state()
-
-    log(
-        "Fetching market report..."
-    )
-
-    market = market_report(state)
-
-    log(
-        "Fetching news report..."
-    )
-
-    news = news_report(state)
-
-    message = (
-        market
-        + "\n\n"
-        + news
-    )
-
-    log(
-        "Sending Telegram report..."
-    )
-
-    send_telegram(message)
-
-    save_state(state)
-
-    log(
-        "Telegram report sent successfully."
-    )
-
-    log(
-        "TAKY CRYPTO SMART BOT finished successfully."
-    )
-
-
-if __name__ == "__main__":
-    main()
+            
