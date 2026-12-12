@@ -871,4 +871,5 @@ def news_report(state):
                 )
 
                 if not title or guid in seen:
+                    continue
             
