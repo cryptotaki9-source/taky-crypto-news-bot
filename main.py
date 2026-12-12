@@ -555,12 +555,13 @@ def get_publish_date(item):
             return dt.astimezone(timezone.utc)
         except (TypeError, ValueError):
             return None
-            def classify_news(text):
+def classify_news(text):
     negative = [
         "hack", "exploit", "breach", "lawsuit", "ban", "delist",
         "bankruptcy", "fraud", "attack", "security incident",
         "investigation", "outage", "suspends",
     ]
+
     positive = [
         "approval", "approved", "partnership", "launch", "listing",
         "integration", "upgrade", "adoption", "record high",
