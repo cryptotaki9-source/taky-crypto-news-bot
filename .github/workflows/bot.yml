@@ -27,6 +27,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore and save bot state
+        uses: actions/cache@v4
+        with:
+          path: seen.json
+          key: taky-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            taky-state-
       - name: Run monitor once
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
