@@ -332,7 +332,7 @@ def check_price_alerts(state):
         alerts[symbol] = side
 
     lines.extend(["", "المصدر: CoinGecko", "هذا تقرير متابعة وليس توصية تداول."])
-    send_telegram("\\n".join(lines))
+    send_telegram("\n".join(lines))
     for message in unusual:
         send_telegram(message)
     state['last_price_check'] = now
@@ -436,12 +436,12 @@ def check_market_events(state):
                 continue
             note = "تنبيه تقريبي؛ قد يتأثر بتأخير تشغيل GitHub Actions." if phase == "PRE" else "حسب ساعات التداول المعتادة، دون التحقق من العطلات."
             message = (
-                "🔔 TAKY MARKET ALERT\\n\\n"
-                f"{title}\\n"
-                f"🏛️ {event['name']}\\n"
-                f"🕒 موعد السوق بتوقيت تونس: {tunisia_time.strftime('%H:%M')}\\n"
-                f"📅 {tunisia_time.strftime('%Y-%m-%d')}\\n"
-                f"🌍 توقيت السوق المحلي: {event['local_clock']}\\n"
+                "🔔 TAKY MARKET ALERT\n\n"
+                f"{title}\n"
+                f"🏛️ {event['name']}\n"
+                f"🕒 موعد السوق بتوقيت تونس: {tunisia_time.strftime('%H:%M')}\n"
+                f"📅 {tunisia_time.strftime('%Y-%m-%d')}\n"
+                f"🌍 توقيت السوق المحلي: {event['local_clock']}\n"
                 f"ℹ️ {note}"
             )
             send_telegram(message)
@@ -584,11 +584,11 @@ def news_report(state):
         if sent_this_run >= NEWS_MAX_SEND_PER_RUN:
             break
         label = "🚨 خبر عاجل" if item["severity"] == "URGENT" else "📰 خبر جديد"
-        message = f"{label} — TAKY CRYPTO NEWS\\n\\n📌 {item['title']}\\n⏱️ منذ: {item['age']} دقيقة"
+        message = f"{label} — TAKY CRYPTO NEWS\n\n📌 {item['title']}\n⏱️ منذ: {item['age']} دقيقة"
         if item.get("summary"):
-            message += f"\\n\\n📝 {item['summary'][:500]}"
+            message += f"\n\n📝 {item['summary'][:500]}"
         if item.get("link"):
-            message += f"\\n\\n🔗 المصدر: {item['link']}"
+            message += f"\n\n🔗 المصدر: {item['link']}"
         try:
             send_telegram(message)
             seen.add(item["guid"])
