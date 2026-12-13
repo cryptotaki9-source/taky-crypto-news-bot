@@ -37,6 +37,7 @@ REQUEST_TIMEOUT = 20
 
 PRICE_ALERT_LIMIT = 5.0
 NEWS_MAX_AGE_MINUTES = 1440  # Accept relevant news published in the last 24 hours
+URGENT_MAX_AGE_MINUTES = 180  # Older breaking stories go to the hourly digest
 NEWS_MAX_ITEMS_PER_FEED = 40
 NEWS_MAX_SEND_PER_RUN = 5
 NEWS_DIGEST_INTERVAL_SECONDS = 3600
@@ -560,6 +561,11 @@ def news_report(state):
                     continue
 
                 severity = classify_news(searchable)
+                # A serious event is not necessarily breaking news when it is old.
+                # Keep older incidents in the hourly digest instead of sending a stale alert.
+                if severity == "URGENT" and age_minutes > URGENT_MAX_AGE_MINUTES:
+                    severity = "IMPORTANT"
+
                 candidates.append({
                     "guid": guid,
                     "title": title,
