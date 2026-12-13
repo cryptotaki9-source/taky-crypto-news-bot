@@ -36,7 +36,7 @@ STATE_FILE = "seen.json"
 REQUEST_TIMEOUT = 20
 
 PRICE_ALERT_LIMIT = 5.0
-NEWS_MAX_AGE_MINUTES = 90
+NEWS_MAX_AGE_MINUTES = 1440  # Accept relevant news published in the last 24 hours
 NEWS_MAX_ITEMS_PER_FEED = 40
 NEWS_MAX_SEND_PER_RUN = 5
 NEWS_DIGEST_INTERVAL_SECONDS = 3600
@@ -56,6 +56,7 @@ RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "https://cointelegraph.com/rss",
     "https://decrypt.co/feed",
+    "https://www.bitcoinmagazine.com/.rss/full/",
 ]
 
 KEYWORDS = [
@@ -514,7 +515,10 @@ def classify_news(text):
         return "URGENT"
     if any(term in lowered for term in important_terms):
         return "IMPORTANT"
-    return "LOW"
+
+    # This classifier is called only after an item matches a monitored asset
+    # or major-market keyword, so retain it for the hourly digest.
+    return "IMPORTANT"
 
 
 def news_report(state):
@@ -546,8 +550,10 @@ def news_report(state):
                     continue
 
                 published = get_publish_date(item)
+                # Some RSS publishers omit dates. Treat current feed entries as
+                # newly observed instead of silently discarding them.
                 if published is None:
-                    continue
+                    published = now
 
                 age_minutes = (now - published).total_seconds() / 60
                 if age_minutes < -5 or age_minutes > NEWS_MAX_AGE_MINUTES:
@@ -631,6 +637,20 @@ def main():
 
     logger.info("Starting TAKY CRYPTO SMART BOT")
     state = load_state()
+
+    # One-time end-to-end Telegram delivery check.
+    if not state.get("telegram_delivery_test_sent"):
+        try:
+            send_telegram(
+                "✅ TAKY CRYPTO NEWS BOT متصل بنجاح!\n"
+                "وصل اختبار الإرسال إلى Telegram. سأرسل الأخبار المهمة "
+                "والتنبيهات العاجلة فقط، دون تقارير أسعار متكررة."
+            )
+            state["telegram_delivery_test_sent"] = True
+            logger.info("Telegram delivery test sent successfully")
+        except Exception:
+            logger.exception("Telegram delivery test failed")
+            # Retry on the next scheduled run if Telegram is unavailable.
 
     # Market session notifications are checked on each scheduled run.
     try:
