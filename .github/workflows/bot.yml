@@ -19,6 +19,8 @@ on:
       timezone: "Europe/Berlin"
     - cron: "28 9 * * 1-5"
       timezone: "America/New_York"
+    - cron: "58 16 * * 0"
+      timezone: "America/New_York"
 
 concurrency:
   group: taky-crypto-smart-bot
