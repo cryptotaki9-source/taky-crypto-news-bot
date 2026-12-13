@@ -1,6 +1,9 @@
 name: Crypto News Bot
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
   schedule:
     # Run every five minutes for news/session checks. Price scans are hourly in main.py.
