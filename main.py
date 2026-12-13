@@ -577,49 +577,27 @@ def news_report(state):
 
     candidates.sort(key=lambda item: item["published"], reverse=True)
 
-    # High-impact stories are sent immediately; ordinary stories are queued
-    # for one compact hourly digest rather than flooding Telegram.
+    # Every newly discovered story matching a monitored asset is sent immediately.
+    # Unsent overflow is deliberately not marked as seen and will be retried next scan.
+    sent_this_run = 0
     for item in candidates:
-        if item["severity"] == "URGENT":
-            message = (
-                "🚨 خبر عاجل — يحتاج انتباهك\n\n"
-                f"📌 {item['title']}\n"
-                f"⏱️ منذ: {item['age']} دقيقة\n"
-            )
-            if item["link"]:
-                message += f"\n🔗 {item['link']}"
+        if sent_this_run >= NEWS_MAX_SEND_PER_RUN:
+            break
+        label = "🚨 خبر عاجل" if item["severity"] == "URGENT" else "📰 خبر جديد"
+        message = f"{label} — TAKY CRYPTO NEWS\\n\\n📌 {item['title']}\\n⏱️ منذ: {item['age']} دقيقة"
+        if item.get("summary"):
+            message += f"\\n\\n📝 {item['summary'][:500]}"
+        if item.get("link"):
+            message += f"\\n\\n🔗 المصدر: {item['link']}"
+        try:
             send_telegram(message)
-        elif item["severity"] == "IMPORTANT":
-            pending.append(item)
+            seen.add(item["guid"])
+            sent_this_run += 1
+        except Exception:
+            logger.exception("Could not send news item: %s", item["title"])
 
-        seen.add(item["guid"])
-
-    # Keep the queue small and deduplicated.
-    state["news_pending"] = pending[-100:]
+    state["news_pending"] = []
     state["news"] = list(seen)[-1000:]
-
-    last_digest = int(state.get("last_news_digest", 0) or 0)
-    if int(time.time()) - last_digest >= NEWS_DIGEST_INTERVAL_SECONDS:
-        digest_items = state["news_pending"][-NEWS_MAX_SEND_PER_RUN:]
-        if digest_items:
-            lines = ["📰 ملخص الأخبار المهمة — TAKY", ""]
-            for index, item in enumerate(digest_items, 1):
-                lines.append(f"{index}. {item['title']}")
-                lines.append(f"   ⏱️ منذ {item['age']} دقيقة")
-                if item.get("link"):
-                    lines.append(f"   🔗 {item['link']}")
-                lines.append("")
-
-            lines.append("ℹ️ الأخبار منخفضة التأثير يتم تجاهلها.")
-            send_telegram("\n".join(lines))
-
-            sent_guids = {item["guid"] for item in digest_items}
-            state["news_pending"] = [
-                item for item in state["news_pending"]
-                if item.get("guid") not in sent_guids
-            ]
-
-        state["last_news_digest"] = int(time.time())
 
     logger.info(
         "News scan complete; new=%s pending=%s",
@@ -666,7 +644,7 @@ def main():
     except Exception:
         logger.exception("Price alert section failed")
 
-    # Urgent news is immediate; important news is batched hourly.
+    # All matching news is sent immediately when discovered.
     try:
         news_report(state)
     except Exception:
