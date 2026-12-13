@@ -427,7 +427,8 @@ def check_market_events(state):
 
         if event["type"] == "OPEN":
             phases = []
-            if (os.getenv("GITHUB_EVENT_SCHEDULE", "") in MARKET_PREOPEN_SCHEDULES\n                    and 0 < minutes_until <= MARKET_PHASE_WINDOW_MINUTES):
+            if (os.getenv("GITHUB_EVENT_SCHEDULE", "") in MARKET_PREOPEN_SCHEDULES
+                    and 0 < minutes_until <= MARKET_PHASE_WINDOW_MINUTES):
                 phases.append(("PRE", "⏳ تنبيه مسبق: الافتتاح قريب"))
             if -MARKET_PHASE_WINDOW_MINUTES <= minutes_until <= 0:
                 phases.append(("OPEN", "🟢 تم افتتاح السوق"))
