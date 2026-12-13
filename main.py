@@ -36,10 +36,12 @@ STATE_FILE = "seen.json"
 REQUEST_TIMEOUT = 20
 
 PRICE_ALERT_LIMIT = 5.0
-NEWS_MAX_AGE_MINUTES = 30
-NEWS_MAX_ITEMS_PER_FEED = 30
-NEWS_MAX_SEND_PER_RUN = 8
-MARKET_ALERT_WINDOW_MINUTES = 20
+NEWS_MAX_AGE_MINUTES = 90
+NEWS_MAX_ITEMS_PER_FEED = 40
+NEWS_MAX_SEND_PER_RUN = 5
+NEWS_DIGEST_INTERVAL_SECONDS = 3600
+PRICE_CHECK_INTERVAL_SECONDS = 3600
+MARKET_ALERT_WINDOW_MINUTES = 30
 
 COINS = {
     "BTC": {"id": "bitcoin", "name": "Bitcoin"},
@@ -159,6 +161,9 @@ def load_state():
     state.setdefault("price_alerts", {})
     state.setdefault("market_events_sent", [])
     state.setdefault("history_cache", {})
+    state.setdefault("news_pending", [])
+    state.setdefault("last_news_digest", 0)
+    state.setdefault("last_price_check", 0)
     return state
 
 
@@ -277,131 +282,61 @@ def calculate_rsi(values, period=14):
 # CRYPTO MARKET REPORT AND PRICE ALERTS
 # =========================================================
 
-def market_report(state):
-    lines = [
-        "📊 TAKY CRYPTO SMART BOT",
-        "تقرير السوق — المصدر: CoinGecko",
-        "المؤشرات محسوبة من البيانات التاريخية المتاحة.",
-        "",
-    ]
-
-    alerts = state.setdefault("price_alerts", {})
+def check_price_alerts(state):
+    """
+    Prices are checked at most once per hour.
+    No routine price report is sent. Telegram is notified only when
+    a coin's 24h move first crosses the configured +/- threshold.
+    """
+    now = int(time.time())
+    last_check = int(state.get("last_price_check", 0) or 0)
+    if now - last_check < PRICE_CHECK_INTERVAL_SECONDS:
+        logger.info("Skipping price scan; next scan is hourly")
+        return
 
     try:
         market_data = fetch_market_prices()
-    except Exception as error:
-        logger.exception("CoinGecko price request failed")
-        return (
-            "📊 TAKY CRYPTO SMART BOT\n"
-            "❌ تعذر جلب الأسعار من CoinGecko.\n"
-            f"الخطأ: {type(error).__name__}: {error}"
-        )
+    except Exception:
+        logger.exception("Hourly price scan failed")
+        return
 
-    successful = 0
+    alerts = state.setdefault("price_alerts", {})
+    messages = []
 
     for symbol, config in COINS.items():
-        coin_id = config["id"]
-        logger.info("Processing %s", symbol)
-        ticker = market_data.get(coin_id)
-
+        ticker = market_data.get(config["id"])
         if not ticker:
-            lines.append(f"🪙 {symbol}: لم تُرجع CoinGecko بيانات.")
-            lines.append("")
             continue
-
         try:
             price = float(ticker["current_price"])
             raw_change = ticker.get("price_change_percentage_24h")
-            change = float(raw_change) if raw_change is not None else None
+            if raw_change is None:
+                continue
+            change = float(raw_change)
+        except (TypeError, ValueError, KeyError):
+            continue
 
-            ema9 = ema21 = rsi = support = resistance = None
-            direction = "المؤشرات غير متاحة"
+        side = "UP" if change >= PRICE_ALERT_LIMIT else (
+            "DOWN" if change <= -PRICE_ALERT_LIMIT else "NORMAL"
+        )
+        previous = alerts.get(symbol, "NORMAL")
 
-            try:
-                closes = get_cached_history(state, coin_id)
-                if len(closes) >= 21:
-                    ema9 = calculate_ema(closes, 9)
-                    ema21 = calculate_ema(closes, 21)
-                    rsi = calculate_rsi(closes, 14)
-
-                    recent = closes[-20:]
-                    support = min(recent)
-                    resistance = max(recent)
-
-                    if ema9 is not None and ema21 is not None:
-                        if ema9 > ema21:
-                            direction = "صاعد 📈"
-                        elif ema9 < ema21:
-                            direction = "هابط 📉"
-                        else:
-                            direction = "محايد ↔️"
-            except Exception:
-                logger.exception("Technical indicators failed for %s", symbol)
-
-            change_text = (
-                f"{change:+.2f}%"
-                if change is not None
-                else "غير متاح"
+        if side != "NORMAL" and side != previous:
+            emoji = "🚀" if side == "UP" else "⚠️"
+            messages.append(
+                f"{emoji} تنبيه حركة سعر غير عادية — {symbol}\n"
+                f"السعر: {price:,.8f} USD\n"
+                f"التغير خلال 24 ساعة: {change:+.2f}%\n"
+                "هذا تنبيه مراقبة وليس توصية تداول."
             )
 
-            lines.extend([
-                f"🪙 {symbol} — {config['name']}",
-                f"💵 السعر: {price:,.8f} USD",
-                f"📊 التغير خلال 24 ساعة: {change_text}",
-                f"🧭 الاتجاه: {direction}",
-            ])
+        alerts[symbol] = side
 
-            if ema9 is not None:
-                lines.append(f"EMA 9: {ema9:,.8f}")
-            if ema21 is not None:
-                lines.append(f"EMA 21: {ema21:,.8f}")
-            if rsi is not None:
-                lines.append(f"RSI 14: {rsi:.2f}")
-            if support is not None:
-                lines.append(f"🟢 الدعم التقريبي: {support:,.8f}")
-            if resistance is not None:
-                lines.append(f"🔴 المقاومة التقريبية: {resistance:,.8f}")
+    state["last_price_check"] = now
+    for message in messages:
+        send_telegram(message)
 
-            lines.append("")
-            successful += 1
-
-            # تنبيه عند تجاوز تغير السعر 5% مقارنة بآخر تشغيل.
-            previous = alerts.get(symbol)
-            if change is not None:
-                current_side = (
-                    "UP" if change >= PRICE_ALERT_LIMIT
-                    else "DOWN" if change <= -PRICE_ALERT_LIMIT
-                    else "NORMAL"
-                )
-
-                if current_side != "NORMAL" and previous != current_side:
-                    emoji = "🚀" if current_side == "UP" else "⚠️"
-                    alert_message = (
-                        f"{emoji} TAKY PRICE ALERT\n\n"
-                        f"العملة: {symbol}\n"
-                        f"السعر الحالي: {price:,.8f} USD\n"
-                        f"التغير خلال 24 ساعة: {change_text}\n"
-                        f"الحد المحدد: {PRICE_ALERT_LIMIT:.1f}%"
-                    )
-                    send_telegram(alert_message)
-                    logger.info("Price alert sent for %s", symbol)
-
-                alerts[symbol] = current_side
-
-        except Exception as error:
-            logger.exception("Market processing error for %s", symbol)
-            lines.extend([
-                f"🪙 {symbol}: تعذر إكمال التقرير ({type(error).__name__}).",
-                "",
-            ])
-
-    lines.extend([
-        f"العملات التي جُلب سعرها: {successful}/{len(COINS)}",
-        "",
-        "⚠️ المؤشرات الفنية احتمالية وليست توصية تداول.",
-        "⚠️ البوت للمراقبة فقط ولا ينفذ شراء أو بيع.",
-    ])
-    return "\n".join(lines)
+    logger.info("Hourly price scan completed; alerts sent: %s", len(messages))
 
 
 # =========================================================
@@ -556,31 +491,36 @@ def get_publish_date(item):
         except (TypeError, ValueError):
             return None
 def classify_news(text):
-    negative = [
-        "hack", "exploit", "breach", "lawsuit", "ban", "delist",
-        "bankruptcy", "fraud", "attack", "security incident",
-        "investigation", "outage", "suspends",
-    ]
-
-    positive = [
-        "approval", "approved", "partnership", "launch", "listing",
-        "integration", "upgrade", "adoption", "record high",
-    ]
-
     lowered = text.lower()
-    negative_hits = sum(word in lowered for word in negative)
-    positive_hits = sum(word in lowered for word in positive)
 
-    if negative_hits > positive_hits:
-        return "سلبية محتملة 🔴"
-    if positive_hits > negative_hits:
-        return "إيجابية محتملة 🟢"
-    return "غير واضحة / تحتاج قراءة ⚪"
+    urgent_terms = [
+        "hack", "hacked", "exploit", "security breach", "data breach",
+        "withdrawals suspended", "withdrawal suspension", "exchange halted",
+        "exchange suspends", "delisting", "delisted", "bankruptcy",
+        "insolvency", "sec sues", "charged by sec", "lawsuit",
+        "etf approved", "etf approval", "etf rejected", "protocol exploit",
+        "bridge exploit", "重大", "emergency",
+    ]
+    important_terms = [
+        "binance lists", "binance listing", "listed on binance",
+        "partnership", "integration", "mainnet", "network upgrade",
+        "token unlock", "funding round", "institutional adoption",
+        "regulatory", "regulation", "court ruling", "interest rate",
+        "federal reserve", "fed decision", "inflation data",
+        "product launch", "launches", "acquisition", "airdrop",
+    ]
+
+    if any(term in lowered for term in urgent_terms):
+        return "URGENT"
+    if any(term in lowered for term in important_terms):
+        return "IMPORTANT"
+    return "LOW"
 
 
 def news_report(state):
     now = datetime.now(timezone.utc)
     seen = set(state.get("news", []))
+    pending = state.setdefault("news_pending", [])
     candidates = []
 
     for feed_url in RSS_FEEDS:
@@ -589,23 +529,15 @@ def news_report(state):
             feed = feedparser.parse(feed_url)
 
             if getattr(feed, "bozo", False):
-                logger.warning(
-                    "RSS warning for %s: %s",
-                    feed_url,
-                    getattr(feed, "bozo_exception", "unknown"),
-                )
+                logger.warning("RSS warning for %s: %s", feed_url,
+                               getattr(feed, "bozo_exception", "unknown"))
 
             for item in feed.entries[:NEWS_MAX_ITEMS_PER_FEED]:
                 title = clean_text(item.get("title", ""))
                 summary = clean_text(item.get("summary", ""))
                 link = item.get("link", "")
-                guid = str(
-                    item.get("id")
-                    or item.get("guid")
-                    or link
-                    or title
-                )
-                
+                guid = str(item.get("id") or item.get("guid") or link or title)
+
                 if not title or guid in seen:
                     continue
 
@@ -621,48 +553,70 @@ def news_report(state):
                 if age_minutes < -5 or age_minutes > NEWS_MAX_AGE_MINUTES:
                     continue
 
+                severity = classify_news(searchable)
                 candidates.append({
                     "guid": guid,
                     "title": title,
-                    "summary": summary,
+                    "summary": summary[:700],
                     "link": link,
-                    "published": published,
-                    "age": age_minutes,
+                    "published": published.isoformat(),
+                    "age": max(0, int(age_minutes)),
+                    "severity": severity,
                 })
 
         except Exception as error:
-            logger.warning(
-                "RSS feed failed (%s): %s",
-                feed_url,
-                error,
-            )
+            logger.warning("RSS feed failed (%s): %s", feed_url, error)
 
     candidates.sort(key=lambda item: item["published"], reverse=True)
 
-    sent_count = 0
-    for item in candidates[:NEWS_MAX_SEND_PER_RUN]:
-        news_text = f"{item['title']} {item['summary']}"
-        sentiment = classify_news(news_text)
+    # High-impact stories are sent immediately; ordinary stories are queued
+    # for one compact hourly digest rather than flooding Telegram.
+    for item in candidates:
+        if item["severity"] == "URGENT":
+            message = (
+                "🚨 خبر عاجل — يحتاج انتباهك\n\n"
+                f"📌 {item['title']}\n"
+                f"⏱️ منذ: {item['age']} دقيقة\n"
+            )
+            if item["link"]:
+                message += f"\n🔗 {item['link']}"
+            send_telegram(message)
+        elif item["severity"] == "IMPORTANT":
+            pending.append(item)
 
-        message = (
-            "📰 TAKY CRYPTO NEWS\n\n"
-            f"📌 {item['title']}\n\n"
-            f"🧭 التصنيف الأولي: {sentiment}\n"
-            f"⏱️ منذ: {max(0, int(item['age']))} دقيقة\n"
-        )
-
-        if item["link"]:
-            message += f"\n🔗 {item['link']}"
-
-        send_telegram(message)
         seen.add(item["guid"])
-        sent_count += 1
-        logger.info("News alert sent: %s", item["title"])
 
-    state["news"] = list(seen)[-500:]
+    # Keep the queue small and deduplicated.
+    state["news_pending"] = pending[-100:]
+    state["news"] = list(seen)[-1000:]
 
-    if sent_count == 0:
-        logger.info("No new matching crypto news in the selected time window")
+    last_digest = int(state.get("last_news_digest", 0) or 0)
+    if int(time.time()) - last_digest >= NEWS_DIGEST_INTERVAL_SECONDS:
+        digest_items = state["news_pending"][-NEWS_MAX_SEND_PER_RUN:]
+        if digest_items:
+            lines = ["📰 ملخص الأخبار المهمة — TAKY", ""]
+            for index, item in enumerate(digest_items, 1):
+                lines.append(f"{index}. {item['title']}")
+                lines.append(f"   ⏱️ منذ {item['age']} دقيقة")
+                if item.get("link"):
+                    lines.append(f"   🔗 {item['link']}")
+                lines.append("")
+
+            lines.append("ℹ️ الأخبار منخفضة التأثير يتم تجاهلها.")
+            send_telegram("\n".join(lines))
+
+            sent_guids = {item["guid"] for item in digest_items}
+            state["news_pending"] = [
+                item for item in state["news_pending"]
+                if item.get("guid") not in sent_guids
+            ]
+
+        state["last_news_digest"] = int(time.time())
+
+    logger.info(
+        "News scan complete; new=%s pending=%s",
+        len(candidates), len(state["news_pending"])
+    )
 
 
 # =========================================================
@@ -678,26 +632,19 @@ def main():
     logger.info("Starting TAKY CRYPTO SMART BOT")
     state = load_state()
 
-    # Save state even if one independent section fails.
+    # Market session notifications are checked on each scheduled run.
     try:
         check_market_events(state)
     except Exception:
         logger.exception("Market-session alert section failed")
 
+    # Price scans run hourly only; no five-minute price reports.
     try:
-        report = market_report(state)
-        send_telegram(report)
-        logger.info("Market report sent")
+        check_price_alerts(state)
     except Exception:
-        logger.exception("Market report section failed")
-        try:
-            send_telegram(
-                "⚠️ TAKY BOT: حدث خطأ أثناء إعداد تقرير الأسعار. "
-                "راجع سجل GitHub Actions."
-            )
-        except Exception:
-            logger.exception("Could not send market-report error to Telegram")
+        logger.exception("Price alert section failed")
 
+    # Urgent news is immediate; important news is batched hourly.
     try:
         news_report(state)
     except Exception:
