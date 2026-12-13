@@ -3,7 +3,7 @@ name: Crypto News Bot
 on:
   workflow_dispatch:
   schedule:
-    # Run every five minutes, every day (UTC).
+    # Run every five minutes for news/session checks. Price scans are hourly in main.py.
     - cron: "*/5 * * * *"
 
 concurrency:
