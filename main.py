@@ -414,45 +414,44 @@ def check_market_events(state):
     newly_sent = []
 
     for event in market_event_candidates(now_utc):
-        event_key = event["key"]
-        if event_key in sent:
-            continue
+        base_key = event["key"]
+        minutes_until = (event['time_utc'] - now_utc).total_seconds() / 60
+        tunisia_time = event["time_utc"].astimezone(ZoneInfo("Africa/Tunis"))
 
-        minutes_after = (
-            now_utc - event["time_utc"]
-        ).total_seconds() / 60
+        if event["type"] == "OPEN":
+            phases = []
+            if 0 < minutes_until <= MARKET_PHASE_WINDOW_MINUTES:
+                phases.append(("PRE", "⏳ تنبيه مسبق: الافتتاح قريب"))
+            if -MARKET_PHASE_WINDOW_MINUTES <= minutes_until <= 0:
+                phases.append(("OPEN", "🟢 تم افتتاح السوق"))
+        else:
+            phases = []
+            minutes_after = -minutes_until
+            if 0 <= minutes_after <= MARKET_PHASE_WINDOW_MINUTES:
+                phases.append(("CLOSE", "🔴 إغلاق السوق"))
 
-        if 0 <= minutes_after <= MARKET_ALERT_WINDOW_MINUTES:
-            is_open = event["type"] == "OPEN"
-            label = "افتتاح" if is_open else "إغلاق"
-            emoji = "🟢" if is_open else "🔴"
-
-            tunisia_time = event["time_utc"].astimezone(
-                ZoneInfo("Africa/Tunis")
-            )
-
+        for phase, title in phases:
+            event_key = f"{base_key}:{phase}"
+            if event_key in sent:
+                continue
+            note = "تنبيه تقريبي؛ قد يتأثر بتأخير تشغيل GitHub Actions." if phase == "PRE" else "حسب ساعات التداول المعتادة، دون التحقق من العطلات."
             message = (
-                "🔔 TAKY MARKET ALERT\n\n"
-                f"{emoji} {label} {event['name']}\n"
-                f"🕒 التوقيت في تونس: {tunisia_time.strftime('%H:%M')}\n"
-                f"📅 التاريخ: {tunisia_time.strftime('%Y-%m-%d')}\n"
-                f"🌍 توقيت السوق المحلي: {event['local_clock']}\n"
-                "ℹ️ تنبيه حسب ساعات التداول المعتادة، دون التحقق من العطلات."
+                "🔔 TAKY MARKET ALERT\\n\\n"
+                f"{title}\\n"
+                f"🏛️ {event['name']}\\n"
+                f"🕒 موعد السوق بتوقيت تونس: {tunisia_time.strftime('%H:%M')}\\n"
+                f"📅 {tunisia_time.strftime('%Y-%m-%d')}\\n"
+                f"🌍 توقيت السوق المحلي: {event['local_clock']}\\n"
+                f"ℹ️ {note}"
             )
-
             send_telegram(message)
             sent.add(event_key)
             newly_sent.append(event_key)
-            logger.info(
-                "Market %s alert sent: %s",
-                event["type"], event["name"]
-            )
+            logger.info("Market %s phase sent: %s", phase, event["name"])
 
-    state["market_events_sent"] = list(sent)[-1000:]
-
+    state["market_events_sent"] = list(sent)[-1500:]
     if not newly_sent:
-        logger.info("No market opening/closing event in alert window")
-
+        logger.info("No market event inside an alert window")
 
 # =========================================================
 # CRYPTO NEWS
