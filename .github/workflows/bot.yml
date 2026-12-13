@@ -6,8 +6,19 @@ on:
       - main
   workflow_dispatch:
   schedule:
-    # Run every five minutes for news/session checks. Price scans are hourly in main.py.
+    # General news checks every five minutes; price snapshots are hourly in main.py.
     - cron: "*/5 * * * *"
+    # Dedicated market-open triggers: two minutes before each local opening.
+    - cron: "58 8 * * 1-5"
+      timezone: "Asia/Tokyo"
+    - cron: "28 9 * * 1-5"
+      timezone: "Asia/Shanghai"
+    - cron: "58 7 * * 1-5"
+      timezone: "Europe/London"
+    - cron: "58 8 * * 1-5"
+      timezone: "Europe/Berlin"
+    - cron: "28 9 * * 1-5"
+      timezone: "America/New_York"
 
 concurrency:
   group: taky-crypto-smart-bot
@@ -41,4 +52,5 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule || '' }}
         run: python -u main.py
