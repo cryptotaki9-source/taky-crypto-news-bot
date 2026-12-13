@@ -48,6 +48,7 @@ MARKET_PREOPEN_SCHEDULES = {
     "28 9 * * 1-5",   # Shanghai/Hong Kong 09:28 local; New York uses its own timezone
     "58 7 * * 1-5",   # London 07:58 local
     "58 8 * * 1-5",   # Frankfurt/Paris 08:58 local
+    "58 16 * * 0",  # Forex weekly open: Sunday 16:58 New York time
 }
 
 COINS = {
