@@ -290,15 +290,11 @@ def calculate_rsi(values, period=14):
 # =========================================================
 
 def check_price_alerts(state):
-    """
-    Prices are checked at most once per hour.
-    No routine price report is sent. Telegram is notified only when
-    a coin's 24h move first crosses the configured +/- threshold.
-    """
+    """Send a complete price snapshot once per hour, plus threshold alerts."""
     now = int(time.time())
     last_check = int(state.get("last_price_check", 0) or 0)
     if now - last_check < PRICE_CHECK_INTERVAL_SECONDS:
-        logger.info("Skipping price scan; next scan is hourly")
+        logger.info("Skipping price scan; next report is hourly")
         return
 
     try:
@@ -308,43 +304,39 @@ def check_price_alerts(state):
         return
 
     alerts = state.setdefault("price_alerts", {})
-    messages = []
+    lines = ["📊 تقرير أسعار العملات — TAKY", ""]
+    unusual = []
 
     for symbol, config in COINS.items():
         ticker = market_data.get(config["id"])
         if not ticker:
+            lines.append(f"• {symbol}: تعذر جلب السعر حالياً")
             continue
         try:
             price = float(ticker["current_price"])
             raw_change = ticker.get("price_change_percentage_24h")
-            if raw_change is None:
-                continue
-            change = float(raw_change)
+            change = float(raw_change) if raw_change is not None else None
         except (TypeError, ValueError, KeyError):
+            lines.append(f"• {symbol}: بيانات السعر غير مكتملة")
             continue
 
-        side = "UP" if change >= PRICE_ALERT_LIMIT else (
-            "DOWN" if change <= -PRICE_ALERT_LIMIT else "NORMAL"
-        )
+        change_text = f"{change:+.2f}%" if change is not None else "غير متاح"
+        lines.append(f"• {symbol}: ${price:,.8g} | 24h: {change_text}")
+        if change is None:
+            continue
+        side = "UP" if change >= PRICE_ALERT_LIMIT else ("DOWN" if change <= -PRICE_ALERT_LIMIT else "NORMAL")
         previous = alerts.get(symbol, "NORMAL")
-
         if side != "NORMAL" and side != previous:
             emoji = "🚀" if side == "UP" else "⚠️"
-            messages.append(
-                f"{emoji} تنبيه حركة سعر غير عادية — {symbol}\n"
-                f"السعر: {price:,.8f} USD\n"
-                f"التغير خلال 24 ساعة: {change:+.2f}%\n"
-                "هذا تنبيه مراقبة وليس توصية تداول."
-            )
-
+            unusual.append(f"{emoji} حركة غير عادية — {symbol}: {change:+.2f}% خلال 24 ساعة")
         alerts[symbol] = side
 
-    state["last_price_check"] = now
-    for message in messages:
+    lines.extend(["", "المصدر: CoinGecko", "هذا تقرير متابعة وليس توصية تداول."])
+    send_telegram("\\n".join(lines))
+    for message in unusual:
         send_telegram(message)
-
-    logger.info("Hourly price scan completed; alerts sent: %s", len(messages))
-
+    state['last_price_check'] = now
+    logger.info("Hourly price report sent; unusual alerts: %s", len(unusual))
 
 # =========================================================
 # GLOBAL STOCK MARKET AND FOREX ALERTS
