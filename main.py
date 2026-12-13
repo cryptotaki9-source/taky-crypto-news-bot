@@ -39,10 +39,10 @@ PRICE_ALERT_LIMIT = 5.0
 NEWS_MAX_AGE_MINUTES = 1440  # Accept relevant news published in the last 24 hours
 URGENT_MAX_AGE_MINUTES = 180  # Older breaking stories go to the hourly digest
 NEWS_MAX_ITEMS_PER_FEED = 40
-NEWS_MAX_SEND_PER_RUN = 5
-NEWS_DIGEST_INTERVAL_SECONDS = 3600
+NEWS_MAX_SEND_PER_RUN = 10
 PRICE_CHECK_INTERVAL_SECONDS = 3600
-MARKET_ALERT_WINDOW_MINUTES = 30
+# GitHub Actions has a 5-minute minimum schedule interval; alerts are best-effort.
+MARKET_PHASE_WINDOW_MINUTES = 5
 
 COINS = {
     "BTC": {"id": "bitcoin", "name": "Bitcoin"},
@@ -57,6 +57,11 @@ RSS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "https://cointelegraph.com/rss",
     "https://decrypt.co/feed",
+    "https://www.theblock.co/rss.xml",
+    "https://cryptoslate.com/feed/",
+    "https://thedefiant.io/feed",
+    "https://www.coinbase.com/blog/rss.xml",
+    "https://blog.ethereum.org/feed.xml",
     "https://www.bitcoinmagazine.com/.rss/full/",
 ]
 
