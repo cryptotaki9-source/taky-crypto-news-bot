@@ -42,7 +42,13 @@ NEWS_MAX_ITEMS_PER_FEED = 40
 NEWS_MAX_SEND_PER_RUN = 10
 PRICE_CHECK_INTERVAL_SECONDS = 3600
 # GitHub Actions has a 5-minute minimum schedule interval; alerts are best-effort.
-MARKET_PHASE_WINDOW_MINUTES = 5
+MARKET_PHASE_WINDOW_MINUTES = 3
+MARKET_PREOPEN_SCHEDULES = {
+    "58 8 * * 1-5",   # Tokyo 08:58 local
+    "28 9 * * 1-5",   # Shanghai/Hong Kong 09:28 local; New York uses its own timezone
+    "58 7 * * 1-5",   # London 07:58 local
+    "58 8 * * 1-5",   # Frankfurt/Paris 08:58 local
+}
 
 COINS = {
     "BTC": {"id": "bitcoin", "name": "Bitcoin"},
@@ -420,7 +426,7 @@ def check_market_events(state):
 
         if event["type"] == "OPEN":
             phases = []
-            if 0 < minutes_until <= MARKET_PHASE_WINDOW_MINUTES:
+            if (os.getenv("GITHUB_EVENT_SCHEDULE", "") in MARKET_PREOPEN_SCHEDULES\n                    and 0 < minutes_until <= MARKET_PHASE_WINDOW_MINUTES):
                 phases.append(("PRE", "⏳ تنبيه مسبق: الافتتاح قريب"))
             if -MARKET_PHASE_WINDOW_MINUTES <= minutes_until <= 0:
                 phases.append(("OPEN", "🟢 تم افتتاح السوق"))
@@ -632,9 +638,27 @@ def main():
             logger.exception("Telegram delivery test failed")
             # Retry on the next scheduled run if Telegram is unavailable.
 
-    # Market session notifications are checked on each scheduled run.
+    # Market-session notifications are checked on each scheduled run.
     try:
         check_market_events(state)
+
+        # Dedicated timezone-aware schedule starts two minutes before each open.
+        # Wait only for those dedicated events, then issue the opening alert.
+        schedule = os.getenv("GITHUB_EVENT_SCHEDULE", "")
+        if schedule in MARKET_PREOPEN_SCHEDULES:
+            now_utc = datetime.now(timezone.utc)
+            upcoming = [
+                event for event in market_event_candidates(now_utc)
+                if event["type"] == "OPEN"
+                and 0 < (event["time_utc"] - now_utc).total_seconds() <= 180
+            ]
+            if upcoming:
+                next_open = min(upcoming, key=lambda event: event["time_utc"])
+                delay = max(0, (next_open["time_utc"] - datetime.now(timezone.utc)).total_seconds())
+                if delay > 0:
+                    logger.info("Waiting %.1f seconds for exact market opening alert", delay)
+                    time.sleep(delay)
+                check_market_events(state)
     except Exception:
         logger.exception("Market-session alert section failed")
 
