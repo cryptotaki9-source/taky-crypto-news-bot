@@ -217,12 +217,18 @@ def orderbook_metrics(symbol):
     ask_value = sum(float(p)*float(q) for p, q in asks)
     total = bid_value + ask_value
     imbalance = (bid_value-ask_value)/total if total else 0.0
-    notionals = [float(p)*float(q) for p, q in bids+asks]
+    bid_sizes = [float(p)*float(q) for p, q in bids]
+    ask_sizes = [float(p)*float(q) for p, q in asks]
+    notionals = bid_sizes + ask_sizes
     med = sorted(notionals)[len(notionals)//2] if notionals else 0.0
-    largest = max(notionals) if notionals else 0.0
+    largest_bid = max(bid_sizes) if bid_sizes else 0.0
+    largest_ask = max(ask_sizes) if ask_sizes else 0.0
+    largest = max(largest_bid, largest_ask)
     wall_ratio = largest/med if med > 0 else 0.0
     return {"imbalance": imbalance, "bid_value": bid_value,
-            "ask_value": ask_value, "wall_ratio": wall_ratio}
+            "ask_value": ask_value, "wall_ratio": wall_ratio,
+            "bid_wall_ratio": largest_bid/med if med > 0 else 0.0,
+            "ask_wall_ratio": largest_ask/med if med > 0 else 0.0}
 
 def taker_flow_30s(symbol):
     start_ms = int((time.time()-30)*1000)
@@ -470,6 +476,8 @@ def analyze_symbol(symbol, kl):
         score += int(e9[-1] < e21[-1]) + int(mh < 0) + int(rv <= 50)
         score += int(book["imbalance"] <= -0.08) + int(flow <= -0.05)
         score += int(liq["equal_highs"] or liq["near_prev_high"])
+    wall_support = (side == "BUY" and book["bid_wall_ratio"] >= 5.0) or (side == "SELL" and book["ask_wall_ratio"] >= 5.0)
+    score += int(wall_support)
     if vr >= 1.5:
         score += 1
     if opening:
@@ -547,7 +555,7 @@ def maybe_open(symbol, kl):
 
     state["positions"][symbol] = new_position
     state["daily_trades"] += 1
-    tg_send("🟢 V2 PAPER OPEN %s %s\\nSetup: %s | Score: %d/12\\nEntry: %.8g\\nSL: %.8g\\nTP: %.8g\\nEstimated max risk incl. costs: $%.2f\\nRSI: %.1f | Volume: %.2fx\\nBook imbalance: %.3f | Taker flow: %.3f | 30s flow: %.3f\\n2m/5m/15m trend confirmed\\nFunding rate: %s | Next funding: %s min\\nSession: %s\\nSimulation only." %
+    tg_send("🟢 V2 PAPER OPEN %s %s\\nSetup: %s | Score: %d/13\\nEntry: %.8g\\nSL: %.8g\\nTP: %.8g\\nEstimated max risk incl. costs: $%.2f\\nRSI: %.1f | Volume: %.2fx\\nBook imbalance: %.3f | Taker flow: %.3f | 30s flow: %.3f\\n2m/5m/15m trend confirmed\\nFunding rate: %s | Next funding: %s min\\nSession: %s\\nSimulation only." %
         (symbol, side, analysis["setup"], analysis["score"], entry, sl, tp,
          new_position["risk_cash"], analysis["rsi"], analysis["volume_ratio"],
          analysis["book_imbalance"], analysis["taker_flow"], analysis["taker_flow_30s"],
