@@ -224,6 +224,31 @@ def orderbook_metrics(symbol):
     return {"imbalance": imbalance, "bid_value": bid_value,
             "ask_value": ask_value, "wall_ratio": wall_ratio}
 
+def taker_flow_30s(symbol):
+    start_ms = int((time.time()-30)*1000)
+    trades = get_json("/api/v3/aggTrades", {"symbol": symbol, "startTime": start_ms, "limit": 1000})
+    buy = sell = 0.0
+    for t in trades:
+        value = float(t["p"])*float(t["q"])
+        if t.get("m"):
+            sell += value
+        else:
+            buy += value
+    total = buy+sell
+    return (buy-sell)/total if total else 0.0
+
+def two_minute_trend(kl, side):
+    # Aggregate completed 1m candles into completed 2m closes (Binance spot has no native 2m kline).
+    groups = {}
+    for row in kl[:-1]:
+        bucket = int(row[0]) // 120000
+        groups[bucket] = float(row[4])
+    closes = [groups[k] for k in sorted(groups)]
+    if len(closes) < 25:
+        return False
+    a, b = ema(closes, 9), ema(closes, 21)
+    return a[-1] > b[-1] if side == "BUY" else a[-1] < b[-1]
+
 def taker_flow(symbol):
     trades = get_json("/api/v3/aggTrades", {"symbol": symbol, "limit": 300})
     buy = sell = 0.0
@@ -416,6 +441,7 @@ def analyze_symbol(symbol, kl):
     liq = liquidity_context(closed, ph, pl)
     book = orderbook_metrics(symbol)
     flow = taker_flow(symbol)
+    flow30 = taker_flow_30s(symbol)
     f = candle_features(closed)
     opening, session = opening_context()
 
@@ -451,12 +477,17 @@ def analyze_symbol(symbol, kl):
     # Multi-timeframe EMA trend confirmation (5m and 15m).
     agree_5m = timeframe_agrees(symbol, "5m", side)
     agree_15m = timeframe_agrees(symbol, "15m", side)
-    score += int(agree_5m) + int(agree_15m)
+    agree_2m = two_minute_trend(kl, side)
+    score += int(agree_5m) + int(agree_15m) + int(agree_2m)
+    if side == "BUY":
+        score += int(flow30 >= 0.05)
+    else:
+        score += int(flow30 <= -0.05)
     funding_rate, funding_minutes = funding_context(symbol)
     # Avoid fresh entries within 3 minutes of a perpetual funding event; do not infer funding from spot.
     if funding_minutes is not None and abs(funding_minutes) <= 3:
         return None
-    if score < 6 or not (agree_5m and agree_15m):
+    if score < 7 or not (agree_5m and agree_15m):
         return None
     if side == "BUY" and (book["imbalance"] < -0.05 or flow < -0.10):
         return None
@@ -465,9 +496,9 @@ def analyze_symbol(symbol, kl):
     return {"side": side, "setup": setup, "score": score, "atr": av,
             "volume_ratio": vr, "rsi": rv, "macd_hist": mh,
             "book_imbalance": book["imbalance"], "wall_ratio": book["wall_ratio"],
-            "taker_flow": flow, "session": session, "liq": liq,
+            "taker_flow": flow, "taker_flow_30s": flow30, "session": session, "liq": liq,
             "funding_rate": funding_rate, "funding_minutes": funding_minutes,
-            "agree_5m": agree_5m, "agree_15m": agree_15m,
+            "agree_2m": agree_2m, "agree_5m": agree_5m, "agree_15m": agree_15m,
             "signal_bar": str(closed[-1][0])}
 
 def maybe_open(symbol, kl):
@@ -519,7 +550,10 @@ def maybe_open(symbol, kl):
     tg_send("🟢 V2 PAPER OPEN %s %s\nSetup: %s | Score: %d/8\nEntry: %.8g\nSL: %.8g\nTP: %.8g\nEstimated max risk incl. costs: $%.2f\nRSI: %.1f | Volume: %.2fx\nBook imbalance: %.3f | Taker flow: %.3f\nSession: %s\nSimulation only." %
         (symbol, side, analysis["setup"], analysis["score"], entry, sl, tp,
          new_position["risk_cash"], analysis["rsi"], analysis["volume_ratio"],
-         analysis["book_imbalance"], analysis["taker_flow"], analysis["session"]))
+         analysis["book_imbalance"], analysis["taker_flow"], analysis["taker_flow_30s"],
+         str(analysis["funding_rate"]),
+         str(round(analysis["funding_minutes"], 1)) if analysis["funding_minutes"] is not None else "n/a",
+         analysis["session"]))
     save()
 
 def reset_day():
