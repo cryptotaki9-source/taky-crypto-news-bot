@@ -394,6 +394,9 @@ def close_position(symbol, price, reason):
         state["loss_streak"] += 1
     else:
         state["loss_streak"] = 0
+    if state["loss_streak"] >= MAX_CONSECUTIVE_LOSSES:
+        state["paused"] = True
+        tg_send("🛑 Two consecutive net losses. New entries automatically paused.")
     state["history"].append({"symbol": symbol, "side": p["side"], "entry": p["entry"],
         "exit": price, "qty": p["qty"], "pnl": pnl, "gross": gross, "costs": costs,
         "reason": reason, "time": now_utc().isoformat()})
@@ -600,29 +603,47 @@ def main():
         tg_send("No symbols available; engine stays idle.")
     while True:
         mark_prices = {}
+        market = {}
         try:
             reset_day()
             refresh_news()
             offset = tg_commands(offset)
+
+            # Pass 1: fetch all symbols and calculate portfolio equity before new entries.
             for symbol in active:
-                kl = get_klines(symbol, "1m", 100)
-                if len(kl) < 3:
-                    continue
-                closed = kl[-2]
-                bar_id = str(closed[0])
-                mark_prices[symbol] = float(kl[-1][4])
+                try:
+                    kl = get_klines(symbol, "1m", 100)
+                    if len(kl) < 3:
+                        continue
+                    bar_id = str(kl[-2][0])
+                    mark_prices[symbol] = float(kl[-1][4])
+                    market[symbol] = (kl, bar_id)
+                except Exception as e:
+                    print("Market data error", symbol, repr(e))
+
+            estimate_open_equity(mark_prices)
+
+            # Pass 2: manage existing positions only on a fresh fully closed candle.
+            fresh = []
+            for symbol, pair in market.items():
+                kl, bar_id = pair
                 if state["last_bar"].get(symbol) != bar_id:
                     state["last_bar"][symbol] = bar_id
-                    manage_position(symbol, closed, bar_id)
-                    if not state["paused"]:
-                        try:
-                            maybe_open(symbol, kl)
-                        except Exception as e:
-                            print("Analysis error", symbol, repr(e))
+                    manage_position(symbol, kl[-2], bar_id)
+                    fresh.append((symbol, kl))
+
+            # Recalculate equity after closes; apply daily stop before new entries.
             estimate_open_equity(mark_prices)
-            if state["equity"] <= state["day_start"]*(1-DAILY_LOSS_PCT/100) and not state["paused"]:
-                state["paused"] = True
-                tg_send("🛑 Daily equity loss limit reached (realized + floating). New entries paused.")
+            if state["equity"] <= state["day_start"]*(1-DAILY_LOSS_PCT/100):
+                if not state["paused"]:
+                    state["paused"] = True
+                    tg_send("🛑 Daily equity loss limit reached (realized + floating). New entries paused.")
+
+            if not state["paused"] and not news_blocked():
+                for symbol, kl in fresh:
+                    maybe_open(symbol, kl)
+
+            estimate_open_equity(mark_prices)
             save()
         except KeyboardInterrupt:
             tg_send("TAKY V2 stopped by user.")
