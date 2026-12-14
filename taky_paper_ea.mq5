@@ -208,7 +208,11 @@ void OnTick()
    if(barTime == 0 || barTime == lastBar) return;
    lastBar = barTime;
 
-   double fast[2], slow[2], rsi[1], atr[1];
+   double fast[], slow[], rsi[], atr[];
+   ArrayResize(fast, 2);
+   ArrayResize(slow, 2);
+   ArrayResize(rsi, 1);
+   ArrayResize(atr, 1);
    ArraySetAsSeries(fast, true);
    ArraySetAsSeries(slow, true);
    ArraySetAsSeries(rsi, true);
