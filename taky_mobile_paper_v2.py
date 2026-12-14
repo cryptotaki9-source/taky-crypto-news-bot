@@ -5,6 +5,7 @@
 
 import json, os, time, math
 from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
 from xml.etree import ElementTree
 import requests
 
@@ -273,6 +274,29 @@ def opening_context():
     except Exception:
         return False, "timezone data unavailable"
 
+def funding_context(symbol):
+    # Public perpetual-futures funding data is context only; this bot still paper-trades spot prices.
+    try:
+        r = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex",
+                         params={"symbol": symbol}, timeout=6)
+        r.raise_for_status()
+        item = r.json()
+        minutes = (int(item["nextFundingTime"])/1000.0-time.time())/60.0
+        return float(item["lastFundingRate"]), minutes
+    except Exception:
+        return None, None
+
+def timeframe_agrees(symbol, interval, side):
+    try:
+        bars = get_klines(symbol, interval, 80)[:-1]
+        closes = [float(x[4]) for x in bars]
+        a, b = ema(closes, 9), ema(closes, 21)
+        if not a or not b:
+            return False
+        return a[-1] > b[-1] if side == "BUY" else a[-1] < b[-1]
+    except Exception:
+        return False
+
 def refresh_news():
     ts = time.time()
     if ts - state.get("news_checked", 0) < 300:
@@ -286,8 +310,16 @@ def refresh_news():
         for item in root.findall(".//item")[:30]:
             title = item.findtext("title") or ""
             pub = item.findtext("pubDate") or ""
-            headlines.append((title, pub))
-        flagged = [x[0] for x in headlines if any(term in x[0].lower() for term in NEWS_TERMS)]
+            try:
+                published = parsedate_to_datetime(pub)
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=timezone.utc)
+                age_minutes = (now_utc()-published.astimezone(timezone.utc)).total_seconds()/60.0
+            except Exception:
+                age_minutes = 99999
+            if 0 <= age_minutes <= NEWS_BLOCK_MINUTES:
+                headlines.append(title)
+        flagged = [title for title in headlines if any(term in title.lower() for term in NEWS_TERMS)]
         if flagged:
             state["news_block_until"] = ts + NEWS_BLOCK_MINUTES*60
             state["news_headline"] = flagged[0][:180]
@@ -416,7 +448,15 @@ def analyze_symbol(symbol, kl):
         score += 1
     if opening:
         score += 1
-    if score < 5:
+    # Multi-timeframe EMA trend confirmation (5m and 15m).
+    agree_5m = timeframe_agrees(symbol, "5m", side)
+    agree_15m = timeframe_agrees(symbol, "15m", side)
+    score += int(agree_5m) + int(agree_15m)
+    funding_rate, funding_minutes = funding_context(symbol)
+    # Avoid fresh entries within 3 minutes of a perpetual funding event; do not infer funding from spot.
+    if funding_minutes is not None and abs(funding_minutes) <= 3:
+        return None
+    if score < 6 or not (agree_5m and agree_15m):
         return None
     if side == "BUY" and (book["imbalance"] < -0.05 or flow < -0.10):
         return None
@@ -426,6 +466,8 @@ def analyze_symbol(symbol, kl):
             "volume_ratio": vr, "rsi": rv, "macd_hist": mh,
             "book_imbalance": book["imbalance"], "wall_ratio": book["wall_ratio"],
             "taker_flow": flow, "session": session, "liq": liq,
+            "funding_rate": funding_rate, "funding_minutes": funding_minutes,
+            "agree_5m": agree_5m, "agree_15m": agree_15m,
             "signal_bar": str(closed[-1][0])}
 
 def maybe_open(symbol, kl):
