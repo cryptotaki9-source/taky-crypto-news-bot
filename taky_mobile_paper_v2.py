@@ -547,7 +547,7 @@ def maybe_open(symbol, kl):
 
     state["positions"][symbol] = new_position
     state["daily_trades"] += 1
-    tg_send("🟢 V2 PAPER OPEN %s %s\nSetup: %s | Score: %d/8\nEntry: %.8g\nSL: %.8g\nTP: %.8g\nEstimated max risk incl. costs: $%.2f\nRSI: %.1f | Volume: %.2fx\nBook imbalance: %.3f | Taker flow: %.3f\nSession: %s\nSimulation only." %
+    tg_send("🟢 V2 PAPER OPEN %s %s\\nSetup: %s | Score: %d/12\\nEntry: %.8g\\nSL: %.8g\\nTP: %.8g\\nEstimated max risk incl. costs: $%.2f\\nRSI: %.1f | Volume: %.2fx\\nBook imbalance: %.3f | Taker flow: %.3f | 30s flow: %.3f\\n2m/5m/15m trend confirmed\\nFunding rate: %s | Next funding: %s min\\nSession: %s\\nSimulation only." %
         (symbol, side, analysis["setup"], analysis["score"], entry, sl, tp,
          new_position["risk_cash"], analysis["rsi"], analysis["volume_ratio"],
          analysis["book_imbalance"], analysis["taker_flow"], analysis["taker_flow_30s"],
