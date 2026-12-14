@@ -248,8 +248,9 @@ def two_minute_trend(kl, side):
     groups = {}
     for row in kl[:-1]:
         bucket = int(row[0]) // 120000
-        groups[bucket] = float(row[4])
-    closes = [groups[k] for k in sorted(groups)]
+        groups.setdefault(bucket, []).append((int(row[0]), float(row[4])))
+    # Only use fully formed 2m candles containing both 1m bars.
+    closes = [sorted(rows)[-1][1] for k, rows in sorted(groups.items()) if len(rows) >= 2]
     if len(closes) < 25:
         return False
     a, b = ema(closes, 9), ema(closes, 21)
