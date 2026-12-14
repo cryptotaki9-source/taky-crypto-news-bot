@@ -459,9 +459,9 @@ def analyze_symbol(symbol, kl):
     setup = None
     score = 0
     # Reversal after a confirmed liquidity sweep.
-    if liq["sweep_low"] and vr >= 1.3 and f["lower_wick"] > f["body_ratio"]*max(f["high"]-f["low"], 1e-12):
+    if liq["sweep_buy"] and vr >= 1.3 and f["lower_wick"] > f["body_ratio"]*max(f["high"]-f["low"], 1e-12):
         side, setup = "BUY", "LIQUIDITY_SWEEP_REVERSAL"
-    elif liq["sweep_high"] and vr >= 1.3 and f["upper_wick"] > f["body_ratio"]*max(f["high"]-f["low"], 1e-12):
+    elif liq["sweep_sell"] and vr >= 1.3 and f["upper_wick"] > f["body_ratio"]*max(f["high"]-f["low"], 1e-12):
         side, setup = "SELL", "LIQUIDITY_SWEEP_REVERSAL"
     # Momentum continuation if no sweep reversal is present.
     elif e9[-1] > e21[-1] and mh > 0 and rv >= 53 and f["bull"] and vr >= 1.5:
